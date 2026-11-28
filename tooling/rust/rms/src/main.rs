@@ -21650,6 +21650,62 @@ fn binding_symbol_reference_parts_exist(
     }
 }
 
+fn dependency_consumer_symbol_exists(
+    base: &Path,
+    implementation: &LoadedManifest,
+    reference: &str,
+) -> bool {
+    if binding_symbol_reference_exists(base, implementation, reference) {
+        return true;
+    }
+    if proof_source_binding(implementation, reference) != Some("swift")
+        || get_str(&implementation.value, &["binding"]) != Some("rust")
+    {
+        return false;
+    }
+    let Some((path, symbol)) = binding_reference_parts(reference) else {
+        return false;
+    };
+    let Ok(root) = fs::canonicalize(rms_root_for(&implementation.path)) else {
+        return false;
+    };
+    let Ok(file) = fs::canonicalize(base.join(path)) else {
+        return false;
+    };
+    if !file.starts_with(root) {
+        return false;
+    }
+    let Ok(source) = fs::read_to_string(file) else {
+        return false;
+    };
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_swift::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(&source, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let declarations = root
+        .named_children(&mut cursor)
+        .filter(|node| {
+            matches!(node.kind(), "class_declaration" | "protocol_declaration")
+                && !node.has_error()
+                && node
+                    .child_by_field_name("declaration_kind")
+                    .is_some_and(|kind| kind.kind() != "extension")
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| name.utf8_text(source.as_bytes()) == Ok(symbol))
+        })
+        .count();
+    declarations == 1
+}
+
 fn swift_binding_symbol_exists(source: &str, symbol: &str) -> bool {
     if symbol.contains('(') {
         return effect_analysis::swift_symbol_resolves_exactly(source, symbol);
@@ -26346,6 +26402,7 @@ fn implementation_trace_bundle_paths(
             }
         }
     }
+    let historical_bundles = sealed_historical_trace_bundles(manifest, module_root);
     let trace_dir = module_root.join("verification").join("traces");
     if trace_dir.is_dir() {
         for entry in WalkDir::new(&trace_dir)
@@ -26354,7 +26411,7 @@ fn implementation_trace_bundle_paths(
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_file())
         {
-            if is_trace_bundle_file(entry.path()) {
+            if is_trace_bundle_file(entry.path()) && !historical_bundles.contains(entry.path()) {
                 paths.insert(entry.path().to_path_buf());
             }
         }
@@ -80949,9 +81006,12 @@ fn check_binding_replacement_baseline(
     let diff = Command::new("git")
         .current_dir(root)
         .args([
+            "--no-optional-locks",
             "--literal-pathspecs",
             "diff",
-            "--quiet",
+            "--name-status",
+            "-z",
+            "--no-renames",
             "--no-ext-diff",
             baseline,
             "--",
@@ -80959,10 +81019,24 @@ fn check_binding_replacement_baseline(
         .args(&protected)
         .output()
         .context("compare binding replacement proof history with its receipt revision")?;
-    match diff.status.code() {
-        Some(0) => {}
-        Some(1) => bail!("binding replacement requires the source binding, contracts, and proof history to match the receipt revision"),
-        _ => bail!("could not compare binding replacement proof history: {}", String::from_utf8_lossy(&diff.stderr)),
+    if !diff.status.success() {
+        bail!(
+            "could not compare binding replacement proof history: {}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+    }
+    let paths =
+        String::from_utf8(diff.stdout).context("invalid path in binding replacement history")?;
+    let traces = base.join("verification/traces");
+    let mut fields = paths.split_terminator('\0');
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .map(Path::new)
+            .ok_or_else(|| anyhow!("incomplete Git history comparison"))?;
+        if status != "A" || !path.starts_with(&traces) || !is_trace_bundle_file(path) {
+            bail!("binding replacement requires the source binding, contracts, and proof history to match the receipt revision");
+        }
     }
     Ok(())
 }
@@ -81091,6 +81165,46 @@ fn validated_binding_replacement_history(active: &LoadedManifest) -> Result<Load
     Ok(historical)
 }
 
+fn sealed_historical_trace_bundles(
+    active: &LoadedManifest,
+    module_root: &Path,
+) -> BTreeSet<PathBuf> {
+    let Some(baseline) = get_str(&active.value, &["x-rms", "binding_replacement", "baseline"])
+    else {
+        return BTreeSet::new();
+    };
+    let Ok(historical) = validated_binding_replacement_history(active) else {
+        return BTreeSet::new();
+    };
+    let Ok(repository) =
+        repository_root_for_target(&active.path).and_then(|root| Ok(fs::canonicalize(root)?))
+    else {
+        return BTreeSet::new();
+    };
+    let current = trace_producers_from_implementation(active);
+    trace_producers_from_implementation(&historical)
+        .into_iter()
+        .filter_map(|producer| {
+            if !is_safe_relative_artifact_path(&producer.bundle)
+                || current
+                    .iter()
+                    .any(|entry| same_semantic_path(&entry.bundle, &producer.bundle))
+            {
+                return None;
+            }
+            let path = module_root.join(&producer.bundle);
+            let canonical = fs::canonicalize(&path).ok()?;
+            let relative = canonical.strip_prefix(&repository).ok()?.to_str()?;
+            let blob = Command::new("git")
+                .current_dir(&repository)
+                .args(["show", &format!("{baseline}:{relative}")])
+                .output()
+                .ok()?;
+            (blob.status.success() && blob.stdout == fs::read(&path).ok()?).then_some(path)
+        })
+        .collect()
+}
+
 fn preview_binding_replacement(
     root: &Path,
     implementation: &Path,
@@ -81168,11 +81282,6 @@ fn preview_binding_replacement(
     {
         bail!("Swift source binding does not match its semantic revision");
     }
-    prove_rust_binding_replacement(&candidate)?;
-    require_clean_binding_replacement_history(root, implementation, baseline)?;
-    if git_head(root)? != baseline {
-        bail!("Git HEAD changed while proving the Rust replacement");
-    }
     candidate.value["x-rms"] = YamlValue::Mapping(Default::default());
     candidate.value["x-rms"]["semantic_revision"] = semantic_revision;
     for (key, value) in [
@@ -81193,6 +81302,11 @@ fn preview_binding_replacement(
         &digest,
     );
     validated_binding_replacement_history(&candidate)?;
+    prove_rust_binding_replacement(&candidate)?;
+    require_clean_binding_replacement_history(root, implementation, baseline)?;
+    if git_head(root)? != baseline {
+        bail!("Git HEAD changed while proving the Rust replacement");
+    }
     atomic_replace_file(
         implementation,
         serde_yaml::to_string(&candidate.value)?.as_bytes(),
