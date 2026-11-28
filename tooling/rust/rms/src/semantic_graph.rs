@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    binding_symbol_reference_exists, declared_public_behaviors, declared_required_capabilities,
+    declared_public_behaviors, declared_required_capabilities, dependency_consumer_symbol_exists,
     discover_module_manifests, display_relative, get_path, get_str, get_string_array,
     load_manifest, source_revision, stable_atlas_id, typed_yaml_sequence, warning,
     DependencyBehaviorBinding, Diagnostic, LoadedManifest, MachineEffectProtocol,
@@ -1747,7 +1747,7 @@ fn project_dependency_bindings(
                 .implementation
                 .as_ref()
                 .is_some_and(|implementation| {
-                    binding_symbol_reference_exists(
+                    dependency_consumer_symbol_exists(
                         module.base(),
                         implementation,
                         &binding.consumer,

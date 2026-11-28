@@ -115,7 +115,11 @@ fn mixed_binding_applies_a_declared_stateful_fixture() {
 }
 
 fn exercise_binding_cutover(mixed: bool, stateful: bool) {
-    let root = tests::unique_test_dir("binding-replacement-cutover");
+    let root = tests::unique_test_dir(match (mixed, stateful) {
+        (_, true) => "binding-replacement-stateful",
+        (true, false) => "binding-replacement-mixed",
+        (false, false) => "binding-replacement-rust",
+    });
     fs::create_dir_all(&root).unwrap();
     let project = fs::canonicalize(root).unwrap();
     let root = if stateful {
@@ -497,7 +501,8 @@ realizations:
             remove_yaml_path(machine, &["stateless_justification"]);
         }
         let trace = "verification/traces/stateful_transition_trace.yaml";
-        for manifest in [&mut swift.value, &mut rust] {
+        {
+            let manifest = &mut rust;
             manifest["commands"]["trace-stateful"] = YamlValue::String(
                 "cargo test --offline --test stateful_trace produce_stateful_trace -- --exact"
                     .into(),
@@ -617,6 +622,66 @@ authorities: []
             .unwrap()
             .push(YamlValue::String("Effects.swift#executeEffect".into()));
     }
+    if stateful {
+        let effects = root.join("Effects.swift");
+        let mut swift_effects = fs::read_to_string(&effects).unwrap();
+        swift_effects.push_str(
+            "\npublic struct FixtureEffectPort {}\n/*\npublic struct CommentedPort {}\n*/\n",
+        );
+        fs::write(effects, swift_effects).unwrap();
+        rust["architecture"]["swift_host"]["symbols"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(YamlValue::String("Effects.swift#FixtureEffectPort".into()));
+        module.value["requires"]["capabilities"] = serde_yaml::from_str(
+            "[{name: fixture-host-effect, contract: contracts/fixture-host-effect.yaml}]",
+        )
+        .unwrap();
+        let contract = include_str!(
+            "../../../../examples/commerce/contracts/payment-provider.yaml"
+        )
+        .replacen("name: payment-provider", "name: fixture-host-effect", 1);
+        fs::write(root.join("contracts/fixture-host-effect.yaml"), contract).unwrap();
+        fs::write(
+            root.join("verification/contracts/fixture-host-effect"),
+            "The fixture-host-effect dependency is bound to FixtureEffectPort. The mixed bridge test executes the Swift effect and returns the result to the Rust reducer.\n",
+        )
+        .unwrap();
+        let binding = serde_yaml::from_str(
+            r#"
+- id: host-port
+  capability: fixture-host-effect
+  contract: contracts/fixture-host-effect.yaml
+  consumer: Effects.swift#FixtureEffectPort
+  resolution: external
+"#,
+        )
+        .unwrap();
+        rust["architecture"]["dependency_behavior_bindings"] = binding;
+    }
+    let retired_trace = root.join("verification/traces/retired_swift_trace.yaml");
+    if stateful {
+        fs::copy(
+            root.join("verification/traces/transition_trace.yaml"),
+            &retired_trace,
+        )
+        .unwrap();
+        swift.value["architecture"]["trace"]["producers"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(
+                serde_yaml::from_str(
+                    r#"
+id: retired-swift-producer
+profile: smoke
+bundle: verification/traces/retired_swift_trace.yaml
+command: trace
+runner: Host.swift#produceHostTrace
+"#,
+                )
+                .unwrap(),
+            );
+    }
     fs::write(&replacement, serde_yaml::to_string(&rust).unwrap()).unwrap();
 
     let changes = root.join("verification/changes");
@@ -651,7 +716,11 @@ authorities: []
         fs::write(&module.path, serde_yaml::to_string(&module.value).unwrap()).unwrap();
     }
     fs::write(&path, serde_yaml::to_string(&swift.value).unwrap()).unwrap();
-    fs::write(root.join(".gitignore"), "target/\n.rms/\n/host\n").unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "target/\n.rms/\n/host\n/verification/traces/stateful_transition_trace.yaml\n",
+    )
+    .unwrap();
     for args in [
         vec!["init", "-q"],
         vec!["add", "."],
@@ -749,6 +818,16 @@ authorities: []
         if stateful {
             fs::remove_file(&replacement).unwrap();
             fs::remove_file(&missing_path).unwrap();
+            let add = Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "add",
+                    "-f",
+                    "verification/traces/stateful_transition_trace.yaml",
+                ])
+                .status()
+                .unwrap();
+            assert!(add.success());
             let committed = Command::new("git")
                 .current_dir(&root)
                 .args([
@@ -761,6 +840,7 @@ authorities: []
                     "Apply mixed binding",
                     "--",
                     "implementation.yaml",
+                    "verification/traces/stateful_transition_trace.yaml",
                 ])
                 .output()
                 .unwrap();
@@ -808,6 +888,45 @@ authorities: []
     let active = load_manifest(&path).unwrap();
     assert_eq!(get_str(&active.value, &["binding"]), Some("rust"));
     validated_binding_replacement_history(&active).unwrap();
+    if stateful {
+        let mut invalid = active.clone();
+        for reference in [
+            "Effects.swift#Absent",
+            "Host.swift#FixtureEffectPort",
+            "Effects.swift#CommentedPort",
+        ] {
+            invalid.value["architecture"]["swift_host"]["symbols"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(YamlValue::String(reference.to_string()));
+            assert!(!dependency_consumer_symbol_exists(
+                &root, &invalid, reference
+            ));
+        }
+        invalid.value["architecture"]["swift_host"]["symbols"]
+            .as_sequence_mut()
+            .unwrap()
+            .retain(|symbol| symbol.as_str() != Some("Effects.swift#FixtureEffectPort"));
+        assert!(!dependency_consumer_symbol_exists(
+            &root,
+            &invalid,
+            "Effects.swift#FixtureEffectPort"
+        ));
+        assert!(dependency_consumer_symbol_exists(
+            &root,
+            &active,
+            "Effects.swift#FixtureEffectPort"
+        ));
+        assert!(retired_trace.is_file());
+        assert!(!implementation_trace_bundle_paths(&active, &root).contains(&retired_trace));
+        let original_trace = fs::read(&retired_trace).unwrap();
+        fs::write(&retired_trace, "tampered").unwrap();
+        assert!(implementation_trace_bundle_paths(&active, &root).contains(&retired_trace));
+        assert!(validated_binding_replacement_history(&active).is_err());
+        fs::remove_file(&retired_trace).unwrap();
+        assert!(validated_binding_replacement_history(&active).is_err());
+        fs::write(&retired_trace, original_trace).unwrap();
+    }
     fs::write(&history, "altered\n").unwrap();
     assert!(validated_binding_replacement_history(&active).is_err());
     fs::remove_file(&history).unwrap();
