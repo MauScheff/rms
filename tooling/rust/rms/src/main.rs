@@ -121180,13 +121180,14 @@ properties:
             .contains(&"Local::epoch".into()));
         // Run from the consumer's real project root. Merely making the fixture
         // path relative to this test crate misses the empty-ancestor root case.
-        let binary = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(format!("rms{}", std::env::consts::EXE_SUFFIX));
+        let executable = std::env::current_exe().unwrap();
+        let filename = format!("rms{}", std::env::consts::EXE_SUFFIX);
+        let binary = executable
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join(&filename))
+            .find(|path| path.is_file())
+            .expect("build the top-level RMS CLI before running the subprocess fixture");
         let mut baseline = None;
         for (cwd, target) in [
             (&root, consumer.join("implementation.yaml")),
