@@ -132,7 +132,9 @@ jobs:
         run: cargo test -p rms --locked behavioral_contract::tests
       - name: Swift and Rust binding cutover
         if: runner.os == 'macOS'
-        run: cargo test -p rms --locked binding_replacement_tests::mixed_binding_applies_a_declared_stateful_fixture -- --exact
+        run: |
+          cargo fetch --locked --manifest-path examples/rust/Cargo.toml
+          cargo test -p rms --locked binding_replacement_tests::mixed_binding_applies_a_declared_stateful_fixture -- --exact
       - name: Cross-platform structural and composition checks
         run: |
           cargo run -p rms --locked -- validate --root examples --json
