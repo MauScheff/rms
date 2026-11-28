@@ -21721,6 +21721,32 @@ fn binding_function_references_symbol(
     )
 }
 
+fn proof_source_binding<'a>(
+    implementation: &'a LoadedManifest,
+    reference: &str,
+) -> Option<&'a str> {
+    let binding = get_str(&implementation.value, &["binding"]);
+    if binding == Some("rust")
+        && binding_reference_parts(reference).is_some_and(|(path, _)| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext == "swift")
+        })
+        && get_string_array(
+            &implementation.value,
+            &["architecture", "swift_host", "symbols"],
+        )
+        .iter()
+        .filter(|symbol| symbol.as_str() == reference)
+        .count()
+            == 1
+    {
+        Some("swift")
+    } else {
+        binding
+    }
+}
+
 fn binding_function_references_symbol_with_swift_index(
     base: &Path,
     implementation: &LoadedManifest,
@@ -21734,7 +21760,7 @@ fn binding_function_references_symbol_with_swift_index(
         return false;
     };
     let full_path = base.join(path);
-    match get_str(&implementation.value, &["binding"]) {
+    match proof_source_binding(implementation, function_reference) {
         Some("rust") => with_cached_rust_file(&full_path, |file| {
             rust_function_references_symbol(&file.items, function_symbol, target_symbol)
         })
@@ -21966,12 +21992,23 @@ fn trace_producer_calls_transition_record(
     runner: &str,
     target: &str,
 ) -> bool {
-    if get_str(&implementation.value, &["binding"]) == Some("rust") {
+    if proof_source_binding(implementation, runner) == Some("rust") {
         let Some((path, symbol)) = binding_reference_parts(runner) else {
             return false;
         };
         return rust_trace_proof(base, path, symbol, Some(target)).0;
     }
+    let target = if proof_source_binding(implementation, runner) == Some("swift")
+        && get_str(&implementation.value, &["binding"]) == Some("rust")
+    {
+        get_str(
+            &implementation.value,
+            &["architecture", "swift_host", "bridge", "swift"],
+        )
+        .unwrap_or(target)
+    } else {
+        target
+    };
     binding_function_references_symbol(base, implementation, runner, target)
 }
 
@@ -21980,7 +22017,7 @@ fn trace_producer_serializes_transition_records(
     implementation: &LoadedManifest,
     runner_reference: &str,
 ) -> bool {
-    if get_str(&implementation.value, &["binding"]) == Some("executable") {
+    if proof_source_binding(implementation, runner_reference) == Some("executable") {
         return true;
     }
     let Some((path, runner_symbol)) = binding_reference_parts(runner_reference) else {
@@ -21989,7 +22026,7 @@ fn trace_producer_serializes_transition_records(
     let Ok(source) = fs::read_to_string(base.join(path)) else {
         return false;
     };
-    match get_str(&implementation.value, &["binding"]) {
+    match proof_source_binding(implementation, runner_reference) {
         Some("rust") => rust_trace_serialization_reachable(base, path, runner_symbol),
         Some("swift") => swift_function_source(&source, runner_symbol).is_some_and(|function| {
             function.contains("record.stateBefore")
@@ -22487,10 +22524,10 @@ fn property_runner_calls_operation_with_swift_index(
     operation: Option<&YamlValue>,
     swift_index: Option<&SwiftFunctionIndex>,
 ) -> bool {
-    if get_str(&implementation.value, &["binding"]) == Some("executable") {
+    if proof_source_binding(implementation, runner) == Some("executable") {
         return true;
     }
-    if get_str(&implementation.value, &["binding"]) == Some("fixture") {
+    if proof_source_binding(implementation, runner) == Some("fixture") {
         return binding_symbol_reference_exists(base, implementation, runner);
     }
     let mut symbols = get_path(&implementation.value, &["semantic_functions"])
@@ -22524,7 +22561,7 @@ fn property_runner_calls_operation_with_swift_index(
             symbols.insert(symbol.to_string());
         }
     }
-    if get_str(&implementation.value, &["binding"]) == Some("rust") {
+    if proof_source_binding(implementation, runner) == Some("rust") {
         let Some(calls) = rust_runner_called_symbols(base, runner) else {
             return false;
         };
@@ -22563,7 +22600,7 @@ fn property_runner_calls_operation_with_swift_index(
                 base,
                 implementation,
                 runner,
-                if get_str(&implementation.value, &["binding"]) == Some("swift") {
+                if proof_source_binding(implementation, runner) == Some("swift") {
                     &reference
                 } else {
                     symbol
@@ -22719,10 +22756,10 @@ impl<'ast> Visit<'ast> for RustCalledSymbolVisitor {
 }
 
 fn property_runner_has_oracle(base: &Path, implementation: &LoadedManifest, runner: &str) -> bool {
-    if get_str(&implementation.value, &["binding"]) == Some("executable") {
+    if proof_source_binding(implementation, runner) == Some("executable") {
         return true;
     }
-    if get_str(&implementation.value, &["binding"]) == Some("fixture") {
+    if proof_source_binding(implementation, runner) == Some("fixture") {
         return binding_symbol_reference_exists(base, implementation, runner);
     }
     let Some((path, symbol)) =
@@ -22731,7 +22768,7 @@ fn property_runner_has_oracle(base: &Path, implementation: &LoadedManifest, runn
         return false;
     };
     let full_path = base.join(path);
-    match get_str(&implementation.value, &["binding"]) {
+    match proof_source_binding(implementation, runner) {
         Some("rust") => with_cached_rust_file(&full_path, |file| {
             rust_function_has_oracle(&file.items, symbol)
         })
@@ -22798,7 +22835,7 @@ fn property_generator_is_fixed_literal_corpus(
         return false;
     };
     let full_path = base.join(path);
-    match get_str(&implementation.value, &["binding"]) {
+    match proof_source_binding(implementation, reference) {
         Some("rust") => with_cached_rust_file(&full_path, |file| {
             file.items.iter().any(|item| {
                 let Item::Fn(function) = item else {
