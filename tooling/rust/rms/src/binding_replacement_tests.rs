@@ -889,3 +889,63 @@ precondition(resultOnly.next == 4 && resultOnly.effect == nil)
     )
     .unwrap();
 }
+
+#[test]
+fn mixed_binding_resolves_nested_integration_runner_from_system_root() {
+    let root = tests::unique_test_dir("nested-mixed-runner");
+    let module = root.join("modules/account");
+    fs::create_dir_all(module.join("tests")).unwrap();
+    fs::write(root.join("system.yaml"), "spec: rms/system/v0.1\n").unwrap();
+    fs::write(root.join("outside.rs"), "#[test]\nfn native_bridge() {}\n").unwrap();
+    fs::write(module.join("core.rs"), "pub fn reduce() {}\n").unwrap();
+    fs::write(
+        module.join("Host.swift"),
+        "func bridge() {}\nfunc drive() { bridge() }\n",
+    )
+    .unwrap();
+    fs::write(
+        module.join("tests/native.rs"),
+        "#[test]\nfn native_bridge() {}\n",
+    )
+    .unwrap();
+    let base = r#"spec: rms/implementation/v0.2
+module: account
+binding: rust
+commands:
+  proof: cargo test -p account native_bridge -- --exact
+architecture:
+  swift_host:
+    driver: Host.swift#drive
+    symbols: [Host.swift#drive, Host.swift#bridge]
+    bridge: {swift: Host.swift#bridge, rust: core.rs#reduce, property: bridge-proof}
+  reliability:
+    properties:
+    - id: bridge-proof
+      proves: bridge
+      realizations:
+      - profile: smoke
+        strategy: integration-test
+        command: proof
+        owner_module: account
+        package: account
+        working_directory: modules/account
+        test_selection: native_bridge
+        runner: RUNNER
+"#;
+    for (runner, valid) in [
+        ("modules/account/tests/native.rs#native_bridge", true),
+        ("modules/account/tests/native.rs#missing", false),
+        ("tests/native.rs#native_bridge", false),
+        ("outside.rs#native_bridge", false),
+        ("modules/account/../../outside.rs#native_bridge", false),
+    ] {
+        let implementation = LoadedManifest {
+            path: module.join("implementation.yaml"),
+            value: serde_yaml::from_str(&base.replace("RUNNER", runner)).unwrap(),
+        };
+        let mut diagnostics = Vec::new();
+        validate_swift_host_bridge(&implementation, &mut diagnostics);
+        assert_eq!(diagnostics.is_empty(), valid, "{runner}: {diagnostics:?}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
