@@ -1541,6 +1541,23 @@ enum BindingCommands {
         dry_run: bool,
     },
 
+    /// Preview a replacement implementation binding for the same RMS module.
+    Replace {
+        implementation: PathBuf,
+
+        /// Candidate implementation manifest.
+        #[arg(long)]
+        replacement: PathBuf,
+
+        /// Ready route receipt authorizing this binding migration.
+        #[arg(long)]
+        route_receipt: PathBuf,
+
+        /// Validate and print the candidate without changing canonical files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Deterministically migrate implementation metadata to a newer schema.
     Migrate {
         /// Path to implementation.yaml.
@@ -10954,6 +10971,38 @@ fn run_main() -> Result<()> {
                 println!("route receipt: {}", receipt.receipt_id);
                 Ok(())
             }
+            BindingCommands::Replace {
+                implementation,
+                replacement,
+                route_receipt,
+                dry_run,
+            } => {
+                let implementation = fs::canonicalize(&implementation)
+                    .with_context(|| format!("resolve binding `{}`", implementation.display()))?;
+                let root = repository_root_for_target(&implementation)?;
+                let receipt = require_route_receipt(
+                    &root,
+                    &route_receipt,
+                    "binding-migrate",
+                    &implementation,
+                    None,
+                );
+                require_clean_binding_replacement_history(
+                    &root,
+                    &implementation,
+                    &receipt.payload.git_head,
+                )?;
+                preview_binding_replacement(
+                    &root,
+                    &implementation,
+                    &replacement,
+                    &receipt.payload.git_head,
+                    &receipt.receipt_id,
+                    dry_run,
+                )?;
+                println!("route receipt: {}", receipt.receipt_id);
+                Ok(())
+            }
             BindingCommands::Migrate {
                 implementation,
                 to,
@@ -17918,6 +17967,27 @@ fn execute_property_realizations_with_batch_and_cache(
     shared_proof_cache: Option<&verification::ProofCache>,
 ) -> Result<PropertyRunReport> {
     let manifest = load_manifest(implementation)?;
+    execute_loaded_property_realizations(
+        &manifest,
+        profile,
+        dry_run,
+        timeout_seconds,
+        batch_evidence,
+        shared_proof_cache,
+        true,
+    )
+}
+
+fn execute_loaded_property_realizations(
+    manifest: &LoadedManifest,
+    profile: PropertyProfile,
+    dry_run: bool,
+    timeout_seconds: u64,
+    batch_evidence: Option<&RustBatchProofEvidence>,
+    shared_proof_cache: Option<&verification::ProofCache>,
+    cache_enabled: bool,
+) -> Result<PropertyRunReport> {
+    let implementation = manifest.path.as_path();
     if !is_implementation_spec(get_str(&manifest.value, &["spec"])) {
         bail!(
             "`{}` is not an RMS implementation binding",
@@ -17927,13 +17997,15 @@ fn execute_property_realizations_with_batch_and_cache(
     let mut diagnostics = Vec::new();
     validate_property_implementation(&manifest, &mut diagnostics);
     let mut commands = Vec::new();
-    let owned_proof_cache = if dry_run || shared_proof_cache.is_some() {
+    let owned_proof_cache = if !cache_enabled || dry_run || shared_proof_cache.is_some() {
         None
     } else {
         let project_root = rms_root_for(implementation);
         Some(proof_cache_for_root(&project_root)?)
     };
-    let proof_cache = shared_proof_cache.or(owned_proof_cache.as_ref());
+    let proof_cache = cache_enabled
+        .then(|| shared_proof_cache.or(owned_proof_cache.as_ref()))
+        .flatten();
     let targets = property_targets_from_implementation(
         &manifest,
         &["architecture", "reliability", "properties"],
@@ -52612,101 +52684,140 @@ fn append_applied_semantic_change_audit_checks(
                 None
             }
         };
-        let mut records = Vec::new();
-        for entry in WalkDir::new(&changes_dir)
-            .max_depth(1)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-        {
-            let path = entry.path();
-            if !matches!(
-                path.extension().and_then(|extension| extension.to_str()),
-                Some("yaml") | Some("yml")
-            ) {
+        let historical = if let Some(active) = implementation.as_ref() {
+            if get_path(active, &["x-rms", "binding_replacement"]).is_some() {
+                let active = LoadedManifest {
+                    path: implementation_path.clone(),
+                    value: active.clone(),
+                };
+                match validated_binding_replacement_history(&active) {
+                    Ok(historical) => Some(historical.value),
+                    Err(error) => {
+                        checks.push(audit_check(
+                            "semantic.binding-replacement-history-invalid",
+                            "semantic",
+                            if strict { "fail" } else { "review-required" },
+                            &implementation_path,
+                            error.to_string(),
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        append_binding_history_reflection_checks(
+            &module.value,
+            base,
+            &changes_dir,
+            &implementation_path,
+            historical.as_ref().or(implementation.as_ref()),
+            strict,
+            checks,
+        );
+    }
+}
+
+fn append_binding_history_reflection_checks(
+    module: &YamlValue,
+    base: &Path,
+    changes_dir: &Path,
+    implementation_path: &Path,
+    implementation: Option<&YamlValue>,
+    strict: bool,
+    checks: &mut Vec<AuditCheck>,
+) {
+    let mut records = Vec::new();
+    for entry in WalkDir::new(&changes_dir)
+        .max_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+    {
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("yaml") | Some("yml")
+        ) {
+            continue;
+        }
+        let record = read_semantic_change_header(path);
+        records.push((path.to_path_buf(), record));
+    }
+    let record_keys = records
+        .iter()
+        .map(|(path, _)| semantic_change_path_keys(base, &changes_dir, path))
+        .collect::<Vec<_>>();
+    for (path, record) in &records {
+        let Ok(header) = record else {
+            continue;
+        };
+        let own_keys = semantic_change_path_keys(base, &changes_dir, path);
+        for reference in &header.supersedes {
+            let reference_keys = semantic_change_reference_keys(base, &changes_dir, reference);
+            if !own_keys.is_disjoint(&reference_keys) {
+                checks.push(audit_check(
+                    "semantic.supersession-self-reference",
+                    "semantic",
+                    if strict { "fail" } else { "review-required" },
+                    path,
+                    format!("semantic-change record supersedes itself through `{reference}`"),
+                ));
                 continue;
             }
-            let record = read_semantic_change_header(path);
-            records.push((path.to_path_buf(), record));
-        }
-        let record_keys = records
-            .iter()
-            .map(|(path, _)| semantic_change_path_keys(base, &changes_dir, path))
-            .collect::<Vec<_>>();
-        for (path, record) in &records {
-            let Ok(header) = record else {
-                continue;
-            };
-            let own_keys = semantic_change_path_keys(base, &changes_dir, path);
-            for reference in &header.supersedes {
-                let reference_keys = semantic_change_reference_keys(base, &changes_dir, reference);
-                if !own_keys.is_disjoint(&reference_keys) {
-                    checks.push(audit_check(
-                        "semantic.supersession-self-reference",
-                        "semantic",
-                        if strict { "fail" } else { "review-required" },
-                        path,
-                        format!("semantic-change record supersedes itself through `{reference}`"),
-                    ));
-                    continue;
-                }
-                if !record_keys
-                    .iter()
-                    .any(|candidate| !candidate.is_disjoint(&reference_keys))
-                {
-                    checks.push(audit_check(
-                        "semantic.superseded-change-record-missing",
-                        "semantic",
-                        if strict { "fail" } else { "review-required" },
-                        path,
-                        format!(
-                            "semantic-change record references missing superseded revision `{reference}`; applied history is append-only"
-                        ),
-                    ));
-                }
-            }
-        }
-        let superseded_records =
-            active_semantic_change_superseded_keys(base, &changes_dir, &records);
-        for (path, record) in records {
-            if semantic_change_path_keys(base, &changes_dir, &path)
+            if !record_keys
                 .iter()
-                .any(|key| superseded_records.contains(key))
+                .any(|candidate| !candidate.is_disjoint(&reference_keys))
             {
+                checks.push(audit_check(
+                    "semantic.superseded-change-record-missing",
+                    "semantic",
+                    if strict { "fail" } else { "review-required" },
+                    path,
+                    format!(
+                        "semantic-change record references missing superseded revision `{reference}`; applied history is append-only"
+                    ),
+                ));
+            }
+        }
+    }
+    let superseded_records = active_semantic_change_superseded_keys(base, &changes_dir, &records);
+    for (path, record) in records {
+        if semantic_change_path_keys(base, &changes_dir, &path)
+            .iter()
+            .any(|key| superseded_records.contains(key))
+        {
+            continue;
+        }
+        let change = match record.and_then(|_| read_semantic_change(&path)) {
+            Ok(change) => change,
+            Err(error) => {
+                checks.push(audit_check(
+                    "semantic.applied-change-not-reflected",
+                    "semantic",
+                    if strict { "fail" } else { "review-required" },
+                    &path,
+                    error,
+                ));
                 continue;
             }
-            let change = match record.and_then(|_| read_semantic_change(&path)) {
-                Ok(change) => change,
-                Err(error) => {
-                    checks.push(audit_check(
-                        "semantic.applied-change-not-reflected",
-                        "semantic",
-                        if strict { "fail" } else { "review-required" },
-                        &path,
-                        error,
-                    ));
-                    continue;
-                }
-            };
-            append_semantic_change_module_reflection_checks(
-                &module.value,
-                base,
+        };
+        append_semantic_change_module_reflection_checks(
+            module, base, &path, &change, strict, checks,
+        );
+        if let Some(implementation) = implementation {
+            append_semantic_change_implementation_reflection_checks(
+                implementation,
+                implementation_path,
                 &path,
                 &change,
                 strict,
                 checks,
             );
-            if let Some(implementation) = implementation.as_ref() {
-                append_semantic_change_implementation_reflection_checks(
-                    implementation,
-                    &implementation_path,
-                    &path,
-                    &change,
-                    strict,
-                    checks,
-                );
-            }
         }
     }
 }
@@ -54185,6 +54296,18 @@ fn binding_migration_semantic_integrity(
     let Some(implementation) = implementation else {
         return Ok(None);
     };
+    if get_path(&implementation.value, &["x-rms", "binding_replacement"]).is_some() {
+        let historical = validated_binding_replacement_history(implementation)
+            .map_err(|error| error.to_string())?;
+        if get_str(&historical.value, &["x-rms", "semantic_revision", "digest"])
+            != Some(declared_semantic_revision)
+        {
+            return Err("historical Swift semantic revision does not match the active seal".into());
+        }
+        return Ok(Some(
+            "receipt-gated Swift history and Rust replacement seal verified".into(),
+        ));
+    }
     let base = &["x-rms", "binding_migration"];
     if get_path(&implementation.value, base).is_none() {
         return Ok(None);
@@ -80486,6 +80609,337 @@ fn external_crate_prior_revision(
         }
     }
     bail!("external crate declaration requires an intact prior revision; legacy recovery must reverse only this exact declaration and restore the original seal");
+}
+
+fn require_clean_binding_replacement_history(
+    root: &Path,
+    implementation: &Path,
+    baseline: &str,
+) -> Result<()> {
+    check_binding_replacement_baseline(root, implementation, baseline, true)
+}
+
+fn check_binding_replacement_baseline(
+    root: &Path,
+    implementation: &Path,
+    baseline: &str,
+    include_active_binding: bool,
+) -> Result<()> {
+    let base = implementation
+        .parent()
+        .ok_or_else(|| anyhow!("implementation has no module directory"))?
+        .strip_prefix(root)
+        .context("implementation is outside the receipt repository")?;
+    let mut protected = vec![base.join("module.yaml"), base.join("contracts")];
+    if include_active_binding {
+        protected.push(base.join("implementation.yaml"));
+    }
+    protected.push(base.join("verification"));
+    let diff = Command::new("git")
+        .current_dir(root)
+        .args([
+            "--literal-pathspecs",
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            baseline,
+            "--",
+        ])
+        .args(&protected)
+        .output()
+        .context("compare binding replacement proof history with its receipt revision")?;
+    match diff.status.code() {
+        Some(0) => {}
+        Some(1) => bail!("binding replacement requires the source binding, contracts, and proof history to match the receipt revision"),
+        _ => bail!("could not compare binding replacement proof history: {}", String::from_utf8_lossy(&diff.stderr)),
+    }
+    Ok(())
+}
+
+fn load_historical_swift_binding(
+    root: &Path,
+    active: &LoadedManifest,
+    baseline: &str,
+) -> Result<LoadedManifest> {
+    let relative = active
+        .path
+        .strip_prefix(root)
+        .context("active implementation lies outside the repository")?;
+    let reference = relative
+        .to_str()
+        .ok_or_else(|| anyhow!("invalid implementation path"))?;
+    let resolved = git_revision(root, baseline)
+        .filter(|revision| revision == baseline)
+        .ok_or_else(|| anyhow!("historical binding requires an exact Git commit"))?;
+    check_binding_replacement_baseline(root, &active.path, &resolved, false)?;
+    let value = git_yaml_at_revision(root, &resolved, reference)
+        .ok_or_else(|| anyhow!("historical Swift binding is missing from {resolved}"))?;
+    if get_str(&value, &["binding"]) != Some("swift")
+        || get_str(&active.value, &["binding"]) != Some("rust")
+        || get_str(&value, &["module"]) != get_str(&active.value, &["module"])
+    {
+        bail!("historical Swift binding does not match the active Rust module");
+    }
+    Ok(LoadedManifest {
+        path: active.path.clone(),
+        value,
+    })
+}
+
+#[cfg(test)]
+#[path = "binding_replacement_tests.rs"]
+mod binding_replacement_tests;
+
+fn validate_binding_replacement_obligations(
+    current: &LoadedManifest,
+    candidate: &LoadedManifest,
+) -> Result<()> {
+    let machine_meaning = |manifest: &LoadedManifest| {
+        let mut machine = get_path(&manifest.value, &["architecture", "machine"])
+            .cloned()
+            .unwrap_or(YamlValue::Null);
+        for key in [
+            "name",
+            "types",
+            "transition_function",
+            "transition_record_function",
+            "driver_function",
+            "execution_binding",
+        ] {
+            remove_yaml_path(&mut machine, &[key]);
+        }
+        machine
+    };
+    if machine_meaning(current) != machine_meaning(candidate) {
+        bail!("replacement changes the declared machine semantics");
+    }
+    let public_bindings = ["architecture", "public_behavior_bindings"];
+    if get_path(&current.value, &public_bindings) != get_path(&candidate.value, &public_bindings) {
+        bail!("replacement changes the declared public behavior bindings");
+    }
+    for (section, kind) in [("properties", "property"), ("fuzz_targets", "fuzz")] {
+        let path = ["architecture", "reliability", section];
+        let before = property_targets_from_implementation(current, &path, kind);
+        let after = property_targets_from_implementation(candidate, &path, kind);
+        for obligation in before {
+            let mut matches = after.iter().filter(|target| target.id == obligation.id);
+            let replacement = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "replacement must declare exactly one proof for {}",
+                        obligation.id
+                    )
+                })?;
+            let meaning = |target: &PropertyTargetReport| {
+                let mut definition = target.definition.clone();
+                for key in ["realizations", "command", "evidence", "counterexamples"] {
+                    remove_yaml_path(&mut definition, &[key]);
+                }
+                definition
+            };
+            if meaning(&obligation) != meaning(replacement) {
+                bail!("replacement changes proof obligation {}", obligation.id);
+            }
+            if replacement.realizations.is_empty() {
+                bail!(
+                    "replacement has no executable Rust realization for {}",
+                    obligation.id
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn binding_replacement_digest(value: &YamlValue) -> Result<String> {
+    let mut projection = value.clone();
+    remove_yaml_path(&mut projection, &["x-rms", "binding_replacement", "digest"]);
+    Ok(sha256_bytes(&serde_json::to_vec(
+        &canonical_json_from_yaml(&projection)?,
+    )?))
+}
+
+fn validated_binding_replacement_history(active: &LoadedManifest) -> Result<LoadedManifest> {
+    let field = |name| {
+        get_str(&active.value, &["x-rms", "binding_replacement", name])
+            .ok_or_else(|| anyhow!("replacement seal is missing {name}"))
+    };
+    if field("spec")? != "rms/binding-replacement/v0.1"
+        || !is_sha256_label(field("receipt")?)
+        || field("digest")? != format!("sha256:{}", binding_replacement_digest(&active.value)?)
+    {
+        bail!("binding replacement seal does not match the active manifest");
+    }
+    let root = repository_root_for_target(&active.path)?;
+    let baseline = field("baseline")?;
+    let historical = load_historical_swift_binding(&root, active, baseline)?;
+    validate_binding_replacement_obligations(&historical, active)?;
+    Ok(historical)
+}
+
+fn preview_binding_replacement(
+    root: &Path,
+    implementation: &Path,
+    replacement: &Path,
+    baseline: &str,
+    receipt_id: &str,
+    dry_run: bool,
+) -> Result<()> {
+    let current = load_manifest(implementation)?;
+    let proposed = load_manifest(replacement)?;
+    if get_str(&current.value, &["spec"]) != Some(IMPLEMENTATION_V2_SPEC)
+        || get_str(&proposed.value, &["spec"]) != Some(IMPLEMENTATION_V2_SPEC)
+    {
+        bail!("binding replacement requires v0.2 implementation manifests");
+    }
+    let name = get_str(&current.value, &["module"])
+        .ok_or_else(|| anyhow!("current binding does not declare its module"))?;
+    if get_str(&proposed.value, &["module"]) != Some(name) {
+        bail!("replacement binding must retain module identity");
+    }
+    if get_str(&current.value, &["binding"]) != Some("swift")
+        || get_str(&proposed.value, &["binding"]) != Some("rust")
+    {
+        bail!("this replacement path requires a Swift source binding and a Rust target binding");
+    }
+    if get_path(&proposed.value, &["x-rms"]).is_some() {
+        bail!("replacement cannot supply its own RMS provenance");
+    }
+    let mut candidate = LoadedManifest {
+        path: current.path.clone(),
+        value: proposed.value,
+    };
+    let historical = load_historical_swift_binding(root, &candidate, baseline)?;
+    let base = implementation.parent().unwrap_or_else(|| Path::new("."));
+    let module = load_manifest(&base.join("module.yaml"))?;
+    let mut history_checks = Vec::new();
+    append_binding_history_reflection_checks(
+        &module.value,
+        base,
+        &base.join("verification/changes"),
+        implementation,
+        Some(&historical.value),
+        true,
+        &mut history_checks,
+    );
+    if let Some(failure) = history_checks.iter().find(|check| check.result == "fail") {
+        bail!("historical binding proof failed: {}", failure.note);
+    }
+    validate_binding_replacement_obligations(&current, &candidate)?;
+    let mut diagnostics = Vec::new();
+    validate_loaded_manifest(&candidate, &mut diagnostics);
+    let errors = diagnostics
+        .into_iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| format!("[{}] {}", diagnostic.check, diagnostic.message))
+        .collect::<Vec<_>>();
+    if !errors.is_empty() {
+        bail!("replacement binding is invalid: {}", errors.join("; "));
+    }
+    if dry_run {
+        print!("{}", serde_yaml::to_string(&candidate.value)?);
+        return Ok(());
+    }
+    let semantic_revision = get_path(&historical.value, &["x-rms", "semantic_revision"])
+        .ok_or_else(|| anyhow!("Swift source binding has no sealed semantic revision"))?
+        .clone();
+    let source_digest = semantic_revision_digest(Some(&module), Some(&historical))?;
+    let declared = get_str(&semantic_revision, &["digest"])
+        .ok_or_else(|| anyhow!("Swift semantic revision is missing its digest"))?;
+    if declared != format!("sha256:{source_digest}")
+        && !matches!(
+            binding_migration_semantic_integrity(Some(&historical), declared),
+            Ok(Some(_))
+        )
+    {
+        bail!("Swift source binding does not match its semantic revision");
+    }
+    prove_rust_binding_replacement(&candidate)?;
+    require_clean_binding_replacement_history(root, implementation, baseline)?;
+    if git_head(root)? != baseline {
+        bail!("Git HEAD changed while proving the Rust replacement");
+    }
+    candidate.value["x-rms"] = YamlValue::Mapping(Default::default());
+    candidate.value["x-rms"]["semantic_revision"] = semantic_revision;
+    for (key, value) in [
+        ("spec", "rms/binding-replacement/v0.1".to_string()),
+        ("baseline", baseline.to_string()),
+        ("receipt", format!("sha256:{receipt_id}")),
+    ] {
+        set_yaml_string_path(
+            &mut candidate.value,
+            &["x-rms", "binding_replacement", key],
+            &value,
+        );
+    }
+    let digest = format!("sha256:{}", binding_replacement_digest(&candidate.value)?);
+    set_yaml_string_path(
+        &mut candidate.value,
+        &["x-rms", "binding_replacement", "digest"],
+        &digest,
+    );
+    validated_binding_replacement_history(&candidate)?;
+    atomic_replace_file(
+        implementation,
+        serde_yaml::to_string(&candidate.value)?.as_bytes(),
+    )?;
+    println!(
+        "replaced Swift binding with Rust at {}",
+        implementation.display()
+    );
+    Ok(())
+}
+
+fn prove_rust_binding_replacement(candidate: &LoadedManifest) -> Result<()> {
+    let targets = [("properties", "property"), ("fuzz_targets", "fuzz")]
+        .into_iter()
+        .flat_map(|(section, kind)| {
+            property_targets_from_implementation(
+                candidate,
+                &["architecture", "reliability", section],
+                kind,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut executed = 0;
+    for profile in [
+        PropertyProfile::Smoke,
+        PropertyProfile::Ci,
+        PropertyProfile::Nightly,
+    ] {
+        if !targets.iter().any(|target| {
+            property_realizations_for_profile(target, profile)
+                .next()
+                .is_some()
+        }) {
+            continue;
+        }
+        let report = execute_loaded_property_realizations(
+            candidate, profile, false, 300, None, None, false,
+        )?;
+        if report.result != "pass" {
+            bail!(
+                "replacement Rust proof failed for {}: {}",
+                report.profile,
+                serde_json::to_string(&report)?
+            );
+        }
+        executed += report
+            .commands
+            .iter()
+            .filter(|command| {
+                command.kind != "counterexample:replay"
+                    && command.status == "pass"
+                    && command.exit_code == Some(0)
+            })
+            .count();
+    }
+    if executed == 0 {
+        bail!("replacement must execute at least one Rust proof");
+    }
+    Ok(())
 }
 
 fn run_binding_migrate(
@@ -120726,13 +121180,14 @@ properties:
             .contains(&"Local::epoch".into()));
         // Run from the consumer's real project root. Merely making the fixture
         // path relative to this test crate misses the empty-ancestor root case.
-        let binary = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(format!("rms{}", std::env::consts::EXE_SUFFIX));
+        let executable = std::env::current_exe().unwrap();
+        let filename = format!("rms{}", std::env::consts::EXE_SUFFIX);
+        let binary = executable
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join(&filename))
+            .find(|path| path.is_file())
+            .expect("build the top-level RMS CLI before running the subprocess fixture");
         let mut baseline = None;
         for (cwd, target) in [
             (&root, consumer.join("implementation.yaml")),

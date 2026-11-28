@@ -30,6 +30,8 @@ jobs:
       - name: RMS native release proofs (shard ${{ matrix.shard }})
         run: |
           set -euo pipefail
+          # Some unit fixtures invoke the top-level CLI from the target directory.
+          cargo build -p rms --locked
           provider_test="tests::provider_pipeline_repairs_caches_refreshes_and_deduplicates"
           if [ "$RMS_TEST_SHARD" = "0" ]; then
             RUST_TEST_THREADS=1 cargo test -p rms --locked "$provider_test" -- --exact
