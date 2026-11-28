@@ -28146,11 +28146,16 @@ fn validate_swift_host_bridge(implementation: &LoadedManifest, diagnostics: &mut
         );
         let mut found = properties.iter().filter(|target| target.id == property_id);
         let target = found.next()?;
+        let system_root = rms_root_for(&implementation.path);
         (found.next().is_none()
             && target.realizations.iter().any(|realization| {
                 realization_is_integration_test(realization)
-                    && binding_symbol_reference_exists(base, implementation, &realization.runner)
                     && integration_test_execution(implementation, realization).is_ok()
+                    && binding_symbol_reference_exists(
+                        &system_root,
+                        implementation,
+                        &realization.runner,
+                    )
             }))
         .then_some(())
     })();
