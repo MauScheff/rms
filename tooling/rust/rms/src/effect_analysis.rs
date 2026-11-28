@@ -138,8 +138,11 @@ struct FunctionNode {
 }
 
 pub(crate) fn analyze(input: AnalysisInput) -> EffectAnalysis {
+    let mixed_swift_host = input.binding == "rust-with-swift-host";
+    let mixed_sources = input.binding == "executable" || mixed_swift_host;
     let supported = binding_is_supported(&input.binding)
-        || (input.binding == "executable"
+        || mixed_swift_host
+        || (mixed_sources
             && input
                 .semantic_functions
                 .iter()
@@ -175,8 +178,7 @@ pub(crate) fn analyze(input: AnalysisInput) -> EffectAnalysis {
         .sources
         .iter()
         .filter(|(path, _)| {
-            input.binding == "swift"
-                || (input.binding == "executable" && source_binding(path) == Some("swift"))
+            input.binding == "swift" || (mixed_sources && source_binding(path) == Some("swift"))
         })
         .map(|(path, source)| (path.clone(), source.clone()))
         .collect::<BTreeMap<_, _>>();
@@ -184,7 +186,7 @@ pub(crate) fn analyze(input: AnalysisInput) -> EffectAnalysis {
     let rust_types = RustTypeIndex::from_sources(&input.sources);
     let mut nodes = Vec::new();
     for (path, source) in &input.sources {
-        let source_binding = if input.binding == "executable" {
+        let source_binding = if mixed_sources {
             source_binding(path).unwrap_or("")
         } else {
             input.binding.as_str()
@@ -201,7 +203,9 @@ pub(crate) fn analyze(input: AnalysisInput) -> EffectAnalysis {
     }
     let mut facades = BTreeMap::<String, BTreeSet<String>>::new();
     for facade in &input.authority_facades {
-        let key = if input.binding == "rust" {
+        let key = if input.binding == "rust"
+            || (mixed_swift_host && symbol_source_binding(&facade.symbol) == Some("rust"))
+        {
             facade.symbol.clone()
         } else {
             symbol_name(&facade.symbol).to_string()

@@ -99,6 +99,22 @@ fn binding_replacement_requires_an_executable_realization_for_the_same_obligatio
 
 #[test]
 fn binding_replacement_applies_and_checks_historical_seal() {
+    exercise_binding_cutover(false, false);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn mixed_binding_apply_runs_compiled_bridge_and_checks_history() {
+    exercise_binding_cutover(true, false);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn mixed_binding_applies_a_declared_stateful_fixture() {
+    exercise_binding_cutover(true, true);
+}
+
+fn exercise_binding_cutover(mixed: bool, stateful: bool) {
     let root = tests::unique_test_dir("binding-replacement-cutover");
     fs::create_dir_all(&root).unwrap();
     let root = fs::canonicalize(root).unwrap();
@@ -114,10 +130,323 @@ fn binding_replacement_applies_and_checks_historical_seal() {
 
     let path = root.join("implementation.yaml");
     let replacement = root.join("replacement.yaml");
-    let module = load_manifest(&root.join("module.yaml")).unwrap();
+    let mut module = load_manifest(&root.join("module.yaml")).unwrap();
     let mut swift = load_manifest(&path).unwrap();
     let mut rust = swift.value.clone();
     remove_yaml_path(&mut rust, &["x-rms"]);
+    if mixed {
+        write_typed_handoff_sources(&root);
+        rust["architecture"]["roles"]["machine_driver"] =
+            serde_yaml::from_str("[Host.swift]").unwrap();
+        rust["architecture"]["swift_host"] = serde_yaml::from_str(
+            r#"
+types: {state: Int32, input: Int32, transition_record: HostRecord}
+driver: Host.swift#drive
+symbols: [Host.swift#drive, Host.swift#bridge]
+bridge: {swift: Host.swift#bridge, rust: core.rs#reduce, property: native-bridge}
+"#,
+        )
+        .unwrap();
+        rust["commands"]["bridge-proof"] = YamlValue::String(
+            "cargo test -p rms-rust-example --test mixed_bridge native_bridge -- --exact".into(),
+        );
+        rust["architecture"]["reliability"]["properties"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(
+                serde_yaml::from_str(
+                    r#"
+id: native-bridge
+proves: accepted-widget-has-name
+input_space: valid and rejected input
+operation: bridge
+oracle: [the typed boundary preserves result and effect presence]
+evidence: verification/laws/accepted_widget_has_name
+realizations:
+- profile: smoke
+  strategy: integration-test
+  command: bridge-proof
+  runner: tests/mixed_bridge.rs#native_bridge
+  owner_module: rust-example
+  package: rms-rust-example
+  working_directory: .
+  test_selection: native_bridge
+"#,
+                )
+                .unwrap(),
+            );
+        fs::write(
+            root.join("tests/mixed_bridge.rs"),
+            r#"
+#[test]
+fn native_bridge() {
+    let run = |program: &str, args: &[&str]| {
+        let result = std::process::Command::new(program).args(args).output().unwrap();
+        assert!(result.status.success(), "{program}: {}", String::from_utf8_lossy(&result.stderr));
+    };
+    run("rustc", &["--crate-type", "staticlib", "core.rs", "-o", "libcore_fixture.a"]);
+    run("swiftc", &["Host.swift", "libcore_fixture.a", "-o", "host"]);
+    run("./host", &[]);
+}
+"#,
+        )
+        .unwrap();
+    }
+    if stateful {
+        let widget_path = root.join("src/widget.rs");
+        let widget = fs::read_to_string(&widget_path).unwrap()
+            .replace("        transition(command)", "        transition(initial_state(), command)")
+            .replace("pub fn transition(command: DescribeWidgetCommand) -> RustExampleTransition {\n    transition_record(command).output",
+                "pub fn transition(state: RustExampleState, command: DescribeWidgetCommand) -> RustExampleTransition {\n    transition_record(state, command).output")
+            .replace("pub fn transition_record(command: DescribeWidgetCommand)",
+                "pub fn transition_record(state_before: RustExampleState, command: DescribeWidgetCommand)")
+            .replace("    let state_before = RustExampleState::Ready;\n", "")
+            .replace("    Ready,\n", "    Ready,\n    Pending,\n")
+            .replace("    Describe { widget: Widget },", "    Describe { widget: Widget },\n    Applied,")
+            .replace("    let (event, reply, rejection, branch) = match &command {",
+                "    let (event, reply, rejection, branch) = match &command {\n        DescribeWidgetCommand::Applied => (RustExampleEvent::WidgetDescribed, None, None, \"EffectApplied\"),")
+            .replace("    let next_state = RustExampleState::Ready;",
+                "    let next_state = if branch == \"DescribeWidget\" { RustExampleState::Pending } else { RustExampleState::Ready };")
+            .replace("pub effects: Vec<()>,", "pub effects: Vec<WidgetEffect>,")
+            .replacen("        effects: Vec::new(),", "        effects: if branch == \"DescribeWidget\" { vec![WidgetEffect::Apply] } else { Vec::new() },", 1)
+            .replace("                effects: Vec::new(),", "                effects: vec![super::WidgetEffect::Apply],")
+            .replace("next_state: super::RustExampleState::Ready,", "next_state: super::RustExampleState::Pending,");
+        fs::write(
+            &widget_path,
+            format!(
+                r#"{widget}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WidgetEffect {{ Apply }}
+pub enum WidgetEffectResult {{ Applied }}
+pub struct WidgetEffectEnvelope {{
+    pub effect_id: String,
+    pub requester: String,
+    pub correlation_id: String,
+    pub causation_id: String,
+    pub idempotency_key: String,
+    pub effect: WidgetEffect,
+}}
+pub struct WidgetEffectResultEnvelope {{
+    pub effect_id: String,
+    pub requester: String,
+    pub correlation_id: String,
+    pub causation_id: String,
+    pub status: WidgetEffectResult,
+}}
+
+
+pub fn initial_state() -> RustExampleState {{ RustExampleState::Ready }}
+
+#[no_mangle]
+pub extern "C" fn reduce(_state: i32, input: i32) -> i64 {{
+    let command = match Widget::new(input.to_string()) {{
+        Some(widget) if input >= 0 => DescribeWidgetCommand::Describe {{ widget }},
+        _ if _state == 1 => DescribeWidgetCommand::Applied,
+        _ => DescribeWidgetCommand::RejectEmptyName {{ name: String::new() }},
+    }};
+    let state = if _state == 1 {{ RustExampleState::Pending }} else {{ initial_state() }};
+    let record = transition_record(state, command);
+    (i64::from(record.state_after == RustExampleState::Pending) << 1)
+        | i64::from(!record.output.effects.is_empty())
+}}
+"#
+            ),
+        )
+        .unwrap();
+        let probe_path = root.join("tests/machine_probe.rs");
+        let probe = fs::read_to_string(&probe_path).unwrap().replace(
+            "transition_record(parse_input(input))",
+            "transition_record(rms_rust_example::RustExampleState::Ready, parse_input(input))",
+        );
+        fs::write(probe_path, probe).unwrap();
+        let cargo_path = root.join("Cargo.toml");
+        let cargo = fs::read_to_string(&cargo_path)
+            .unwrap()
+            .replace("[lib]", "[lib]\ncrate-type = [\"rlib\", \"staticlib\"]");
+        fs::write(cargo_path, cargo).unwrap();
+        let host_path = root.join("Host.swift");
+        let host = fs::read_to_string(&host_path)
+            .unwrap()
+            .replace(
+                "next == 7 && effectRequest.effect == 7",
+                "next == 1 && effectRequest.effect == 1",
+            )
+            .replace("    -effect", "    -effect - 1")
+            .replace("completed.next == 14", "completed.next == 0")
+            .replace("resultOnly.next == 4", "resultOnly.next == 0");
+        fs::write(host_path, host).unwrap();
+        let bridge_test_path = root.join("tests/mixed_bridge.rs");
+        let bridge_test = fs::read_to_string(&bridge_test_path).unwrap()
+            .replace(r#"run("rustc", &["--crate-type", "staticlib", "core.rs", "-o", "libcore_fixture.a"]);"#,
+                r#"run("cargo", &["build", "--offline", "--lib", "--target-dir", "target/mixed-static"]);"#)
+            .replace("libcore_fixture.a", "target/mixed-static/debug/librms_rust_example.a");
+        fs::write(bridge_test_path, bridge_test).unwrap();
+        rust["architecture"]["swift_host"]["bridge"]["rust"] =
+            YamlValue::String("src/widget.rs#reduce".into());
+        rust["architecture"]["probe"]["initial_state_function"] =
+            YamlValue::String("src/widget.rs#initial_state".into());
+        for manifest in [&mut swift.value, &mut rust] {
+            manifest["architecture"]["messages"]["effect_envelope"] = serde_yaml::from_str(
+                "[effect_id, requester, correlation_id, causation_id, idempotency_key]",
+            )
+            .unwrap();
+            manifest["architecture"]["messages"]["effect_result_envelope"] = serde_yaml::from_str(
+                "[effect_id, requester, correlation_id, causation_id, status]",
+            )
+            .unwrap();
+            let machine = &mut manifest["architecture"]["machine"];
+            machine["mode"] = YamlValue::String("stateful-transition-machine".into());
+            machine["transition_signature"] = YamlValue::String("state-and-input".into());
+            machine["types"]["effect_envelope"] = YamlValue::String("WidgetEffectEnvelope".into());
+            machine["types"]["effect_result_envelope"] =
+                YamlValue::String("WidgetEffectResultEnvelope".into());
+            machine["types"]["input"] = YamlValue::String("DescribeWidgetCommand".into());
+            machine["types"]["effect"] = YamlValue::String("WidgetEffect".into());
+            machine["types"]["effect_result"] = YamlValue::String("WidgetEffectResult".into());
+            machine["states"] = serde_yaml::from_str("[Ready, Pending]").unwrap();
+            let transitions = machine["transitions"].as_sequence_mut().unwrap();
+            transitions[0]["to"] = YamlValue::String("Pending".into());
+            transitions[0]["effects"] = serde_yaml::from_str("[Apply]").unwrap();
+            transitions.push(serde_yaml::from_str(
+                "{from: Pending, on: Applied, to: Ready, case: EffectApplied, events: [WidgetDescribed]}",
+            ).unwrap());
+            machine["effects"] = serde_yaml::from_str("[Apply]").unwrap();
+            machine["effect_results"] = serde_yaml::from_str("[Applied]").unwrap();
+            machine["effect_protocols"] = serde_yaml::from_str(
+                r#"
+- effect: Apply
+  results: [Applied]
+  executor_role: effect_executor
+  executor_symbol: Host.swift#executeEffect
+  atomicity: one-request-one-result
+"#,
+            )
+            .unwrap();
+            machine["driver_function"] = YamlValue::String("Host.swift#drive".into());
+            remove_yaml_path(machine, &["stateless_justification"]);
+        }
+        let trace = "verification/traces/stateful_transition_trace.yaml";
+        for manifest in [&mut swift.value, &mut rust] {
+            manifest["commands"]["trace-stateful"] = YamlValue::String(
+                "cargo test --offline --test stateful_trace produce_stateful_trace -- --exact"
+                    .into(),
+            );
+            manifest["architecture"]["trace"]["producers"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(
+                    serde_yaml::from_str(
+                        r#"
+id: fixture-stateful-transitions
+profile: smoke
+bundle: verification/traces/stateful_transition_trace.yaml
+command: trace-stateful
+runner: tests/stateful_trace.rs#produce_stateful_trace
+"#,
+                    )
+                    .unwrap(),
+                );
+            manifest["architecture"]["roles"]["trace_producer"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(YamlValue::String("tests/stateful_trace.rs".into()));
+            manifest["architecture"]["roles"]["trace_evidence"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(YamlValue::String(trace.into()));
+        }
+        fs::write(root.join("tests/stateful_trace.rs"), r#"
+use rms_rust_example::{transition_record, DescribeWidgetCommand, RustExampleState, Widget};
+use serde_json::json;
+
+#[test]
+fn produce_stateful_trace() {
+    let Ok(path) = std::env::var("RMS_TRACE_OUTPUT") else { return; };
+    let accepted = transition_record(RustExampleState::Ready,
+        DescribeWidgetCommand::Describe { widget: Widget::new("example").unwrap() });
+    let applied = transition_record(accepted.state_after.clone(), DescribeWidgetCommand::Applied);
+    let rejected = transition_record(RustExampleState::Ready,
+        DescribeWidgetCommand::RejectEmptyName { name: String::new() });
+    let mut records = Vec::new();
+    for (record, name, start) in [(accepted, "Describe", true), (applied, "Applied", false), (rejected, "RejectEmptyName", true)] {
+        records.push(json!({
+            "state_before": record.state_before,
+            "state_after": record.state_after,
+            "input": {"name": name, "data": record.input},
+            "output": record.output,
+            "source": record.source,
+            "scenario_start": start
+        }));
+    }
+    let bundle = json!({"spec":"rms/trace-bundle/v0.1","machine":"RustExampleMachine","records":records});
+    std::fs::write(path, serde_json::to_vec_pretty(&bundle).unwrap()).unwrap();
+}
+"#).unwrap();
+        let trace_output = Command::new("cargo")
+            .current_dir(&root)
+            .env("RMS_TRACE_OUTPUT", root.join(trace))
+            .args([
+                "test",
+                "--offline",
+                "--test",
+                "stateful_trace",
+                "produce_stateful_trace",
+                "--",
+                "--exact",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            trace_output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&trace_output.stderr)
+        );
+        let invocation = Command::new("cargo")
+            .current_dir(&root)
+            .env(
+                "RMS_TRACE_OUTPUT",
+                root.join("verification/traces/transition_trace.yaml"),
+            )
+            .args([
+                "test",
+                "--offline",
+                "--test",
+                "trace_producer",
+                "produce_transition_trace",
+                "--",
+                "--exact",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            invocation.status.success(),
+            "{}",
+            String::from_utf8_lossy(&invocation.stderr)
+        );
+        rust["semantic_functions"].as_sequence_mut().unwrap().push(
+            serde_yaml::from_str(
+                r#"
+id: execute-host-effect
+symbol: Host.swift#executeEffect
+kind: effect-executor
+purity: effectful
+trust: boundary
+authorities: []
+"#,
+            )
+            .unwrap(),
+        );
+        rust["architecture"]["roles"]["effect_executor"] =
+            serde_yaml::from_str("[Host.swift]").unwrap();
+        rust["architecture"]["swift_host"]["types"]["effect"] = YamlValue::String("Int32".into());
+        rust["architecture"]["swift_host"]["types"]["effect_result"] =
+            YamlValue::String("Int32".into());
+        rust["architecture"]["swift_host"]["symbols"]
+            .as_sequence_mut()
+            .unwrap()
+            .push(YamlValue::String("Host.swift#executeEffect".into()));
+    }
     fs::write(&replacement, serde_yaml::to_string(&rust).unwrap()).unwrap();
 
     let changes = root.join("verification/changes");
@@ -146,7 +475,13 @@ fn binding_replacement_applies_and_checks_historical_seal() {
         &["x-rms", "semantic_revision", "change_record_digest"],
         &format!("sha256:{}", sha256_file(&history).unwrap()),
     );
+    if stateful {
+        module.value["x-rms"]["semantic_revision"] =
+            swift.value["x-rms"]["semantic_revision"].clone();
+        fs::write(&module.path, serde_yaml::to_string(&module.value).unwrap()).unwrap();
+    }
     fs::write(&path, serde_yaml::to_string(&swift.value).unwrap()).unwrap();
+    fs::write(root.join(".gitignore"), "target/\n.rms/\n").unwrap();
     for args in [
         vec!["init", "-q"],
         vec!["add", "."],
@@ -182,7 +517,119 @@ fn binding_replacement_applies_and_checks_historical_seal() {
     );
     assert_eq!(load_manifest(&path).unwrap().value, swift.value);
 
-    preview_binding_replacement(&root, &path, &replacement, &baseline, &receipt, false).unwrap();
+    if mixed {
+        let task = "Replace the fixture Swift binding with Rust and a Swift host";
+        let run = root.join(".rms/runs/mixed-binding-cutover");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("request.yaml"), format!("task: {task}\n")).unwrap();
+        fs::write(
+            run.join("intent-schema.json"),
+            serde_json::to_vec(&intent_model_json_schema()).unwrap(),
+        )
+        .unwrap();
+        let artifacts = issue_route_receipt(
+            &root,
+            &run,
+            task,
+            None,
+            "ready",
+            "semantic",
+            Some(&module.path),
+            Some(&path),
+            vec!["binding-migrate".into()],
+            vec![path.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        let receipt = &artifacts.receipt_path;
+        validate_route_receipt(&root, receipt, "binding-migrate", &path, None).unwrap();
+        let binary = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .map(|directory| directory.join(format!("rms{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .expect("build the RMS CLI before running the cutover fixture");
+        let replace = |candidate: &Path| {
+            Command::new(&binary)
+                .current_dir(&root)
+                .args(["binding", "replace"])
+                .arg(&path)
+                .arg("--replacement")
+                .arg(candidate)
+                .arg("--route-receipt")
+                .arg(receipt)
+                .output()
+                .unwrap()
+        };
+        assert!(!replace(&missing_path).status.success());
+        assert_eq!(load_manifest(&path).unwrap().value, swift.value);
+        let applied = replace(&replacement);
+        assert!(
+            applied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        if stateful {
+            fs::remove_file(&replacement).unwrap();
+            fs::remove_file(&missing_path).unwrap();
+            let committed = Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    "Apply mixed binding",
+                    "--",
+                    "implementation.yaml",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                committed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&committed.stderr)
+            );
+            let audit = Command::new(&binary)
+                .current_dir(&root)
+                .args([
+                    "audit",
+                    "--root",
+                    ".",
+                    "--strict",
+                    "--include-examples",
+                    "--json",
+                    "--proof-timeout-seconds",
+                    "30",
+                ])
+                .output()
+                .unwrap();
+            if !audit.status.success() {
+                let report: JsonValue = serde_json::from_slice(&audit.stdout)
+                    .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&audit.stderr)));
+                let failures = report["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|check| check["result"] == "fail")
+                    .collect::<Vec<_>>();
+                panic!("committed strict audit failed: {failures:#?}");
+            }
+        }
+        let mut checks = Vec::new();
+        append_applied_semantic_change_audit_checks(&root, true, true, &mut checks);
+        assert!(
+            !checks.iter().any(|check| check.result == "fail"),
+            "{checks:?}"
+        );
+    } else {
+        preview_binding_replacement(&root, &path, &replacement, &baseline, &receipt, false)
+            .unwrap();
+    }
     let active = load_manifest(&path).unwrap();
     assert_eq!(get_str(&active.value, &["binding"]), Some("rust"));
     validated_binding_replacement_history(&active).unwrap();
@@ -191,4 +638,254 @@ fn binding_replacement_applies_and_checks_historical_seal() {
     fs::remove_file(&history).unwrap();
     assert!(validated_binding_replacement_history(&active).is_err());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_binding_resolves_only_explicit_swift_host_symbols() {
+    let root = tests::unique_test_dir("mixed-binding-symbols");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("core.rs"),
+        "pub fn reduce() {}\npub fn wrong_host() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Host.swift"),
+        "func drive() {}\nfunc unbound() {}\n",
+    )
+    .unwrap();
+    let implementation = LoadedManifest {
+        path: root.join("implementation.yaml"),
+        value: serde_yaml::from_str(
+            r#"spec: rms/implementation/v0.2
+module: fixture
+binding: rust
+architecture:
+  swift_host:
+    symbols:
+    - Host.swift#drive
+    - core.rs#wrong_host
+"#,
+        )
+        .unwrap(),
+    };
+
+    let reducer = binding_symbol_reference_exists(&root, &implementation, "core.rs#reduce");
+    let driver = binding_symbol_reference_exists(&root, &implementation, "Host.swift#drive");
+    let wrong_host = binding_symbol_reference_exists(&root, &implementation, "core.rs#wrong_host");
+    let unbound = binding_symbol_reference_exists(&root, &implementation, "Host.swift#unbound");
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        reducer,
+        "the Rust reducer must resolve in the primary binding"
+    );
+    assert!(
+        driver,
+        "the declared Swift driver must resolve in the host binding"
+    );
+    assert!(
+        !wrong_host,
+        "a host symbol declared in a Rust file must fail"
+    );
+    assert!(
+        !unbound,
+        "a Swift symbol outside the host declaration must fail"
+    );
+}
+
+#[test]
+fn mixed_binding_rejects_a_swift_driver_with_the_wrong_signature() {
+    let root = tests::unique_test_dir("mixed-binding-driver-signature");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("Host.swift");
+    let implementation = LoadedManifest {
+        path: root.join("implementation.yaml"),
+        value: serde_yaml::from_str(
+            r#"spec: rms/implementation/v0.2
+module: fixture
+binding: rust
+architecture:
+  roles:
+    machine_driver: [Host.swift]
+  swift_host:
+    types: {state: HostState, input: HostInput, transition_record: HostRecord}
+    driver: Host.swift#drive
+    symbols: [Host.swift#drive]
+"#,
+        )
+        .unwrap(),
+    };
+    for (input, expected_failure) in [("WrongInput", true), ("HostInput", false)] {
+        fs::write(&path, format!("func drive(_ state: HostState, _ input: {input}) -> HostRecord {{ fatalError() }}\n")).unwrap();
+        let mut diagnostics = Vec::new();
+        validate_swift_host_driver(&implementation, &mut diagnostics);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.check
+                    == "structure.swift-host-driver-signature-mismatch"),
+            expected_failure,
+            "{diagnostics:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_binding_checks_swift_effect_inputs_and_results() {
+    let root = tests::unique_test_dir("mixed-binding-effect-signature");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("Host.swift");
+    let implementation = LoadedManifest {
+        path: root.join("implementation.yaml"),
+        value: serde_yaml::from_str(
+            r#"spec: rms/implementation/v0.2
+module: fixture
+binding: rust
+architecture:
+  roles:
+    effect_executor: [Host.swift]
+  machine:
+    effect_protocols:
+    - effect: Load
+      results: [Loaded]
+      atomicity: per-effect
+      executor_symbol: Host.swift#load
+  swift_host:
+    types: {effect: HostEffect, effect_result: HostResult}
+    symbols: [Host.swift#load]
+"#,
+        )
+        .unwrap(),
+    };
+    for (input, result, expected_failure) in [
+        ("WrongEffect", "HostResult", true),
+        ("HostEffect", "WrongResult", true),
+        ("HostEffect", "HostResult", false),
+    ] {
+        fs::write(
+            &path,
+            format!("func load(_ effect: {input}) -> {result} {{ fatalError() }}\n"),
+        )
+        .unwrap();
+        let mut diagnostics = Vec::new();
+        validate_swift_host_effects(&implementation, &mut diagnostics);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.check
+                    == "structure.swift-host-executor-signature-mismatch"),
+            expected_failure,
+            "{diagnostics:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_binding_rejects_a_host_without_bridge_proof() {
+    let implementation = LoadedManifest {
+        path: PathBuf::from("fixture/implementation.yaml"),
+        value: serde_yaml::from_str(
+            r#"spec: rms/implementation/v0.2
+module: fixture
+binding: rust
+architecture:
+  swift_host:
+    driver: Host.swift#drive
+    symbols: [Host.swift#drive]
+"#,
+        )
+        .unwrap(),
+    };
+    let mut diagnostics = Vec::new();
+    validate_swift_host_bridge(&implementation, &mut diagnostics);
+    assert!(diagnostics
+        .iter()
+        .any(|diagnostic| { diagnostic.check == "structure.swift-host-bridge-proof-missing" }));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn mixed_binding_fixture_runs_a_typed_swift_rust_handoff() {
+    let root = tests::unique_test_dir("mixed-binding-typed-handoff");
+    fs::create_dir_all(&root).unwrap();
+    write_typed_handoff_sources(&root);
+    let run = |program: &str, args: &[&str]| {
+        let output = Command::new(program)
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{program} {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(
+        "rustc",
+        &[
+            "--crate-type",
+            "staticlib",
+            "core.rs",
+            "-o",
+            "libcore_fixture.a",
+        ],
+    );
+    run("swiftc", &["Host.swift", "libcore_fixture.a", "-o", "host"]);
+    run("./host", &[]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn write_typed_handoff_sources(root: &Path) {
+    fs::write(
+        root.join("core.rs"),
+        r#"
+#[no_mangle]
+pub extern "C" fn reduce(state: i32, input: i32) -> i64 {
+    if input < 0 {
+        return i64::from(state.saturating_add(input.saturating_neg())) << 1;
+    }
+    (i64::from(state.saturating_add(input)) << 1) | 1
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("Host.swift"),
+        r#"
+@_silgen_name("reduce")
+func rustReduce(_ state: Int32, _ input: Int32) -> Int64
+
+struct HostRecord {
+    let next: Int32
+    let effect: Int32?
+}
+
+func bridge(_ state: Int32, _ input: Int32) -> HostRecord {
+    let record = rustReduce(state, input)
+    let next = Int32(record >> 1)
+    return HostRecord(next: next, effect: record & 1 == 0 ? nil : next)
+}
+
+func executeEffect(_ effect: Int32) -> Int32 {
+    -effect
+}
+
+func drive(_ state: Int32, _ input: Int32) -> HostRecord {
+    let record = bridge(state, input)
+    guard let effect = record.effect else { return record }
+    return bridge(record.next, executeEffect(effect))
+}
+
+let effectRequest = bridge(3, 4)
+precondition(effectRequest.next == 7 && effectRequest.effect == 7)
+let completed = drive(3, 4)
+precondition(completed.next == 14 && completed.effect == nil)
+let resultOnly = drive(3, -1)
+precondition(resultOnly.next == 4 && resultOnly.effect == nil)
+"#,
+    )
+    .unwrap();
 }

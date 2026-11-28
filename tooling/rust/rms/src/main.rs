@@ -21588,6 +21588,39 @@ fn binding_symbol_reference_parts_exist(
     if !full_path.is_file() {
         return false;
     }
+    if get_str(&implementation.value, &["binding"]) == Some("rust") {
+        let reference = format!("{path}#{symbol}");
+        let host = get_string_array(
+            &implementation.value,
+            &["architecture", "swift_host", "symbols"],
+        );
+        let declarations = host
+            .iter()
+            .filter(|declared| *declared == &reference)
+            .count();
+        if declarations != 0 {
+            let system_root = fs::canonicalize(rms_root_for(&implementation.path));
+            return declarations == 1
+                && full_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    == Some("swift")
+                && system_root.is_ok_and(|root| {
+                    fs::canonicalize(&full_path).is_ok_and(|source| source.starts_with(root))
+                })
+                && fs::read_to_string(&full_path).is_ok_and(|source| {
+                    effect_analysis::swift_symbol_resolves_exactly(&source, symbol)
+                });
+        }
+        if !host.is_empty()
+            && full_path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("swift")
+        {
+            return false;
+        }
+    }
     if get_str(&implementation.value, &["binding"]) == Some("executable") {
         return true;
     }
@@ -27988,7 +28021,152 @@ fn validate_context_map(manifest: &LoadedManifest, diagnostics: &mut Vec<Diagnos
     check_contract_refs(manifest, diagnostics, &["relationships"]);
 }
 
+fn validate_swift_host_driver(implementation: &LoadedManifest, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(host) = get_path(&implementation.value, &["architecture", "swift_host"]) else {
+        return;
+    };
+    let valid = (|| {
+        if get_str(&implementation.value, &["binding"]) != Some("rust") {
+            return None;
+        }
+        let driver = get_str(host, &["driver"])?;
+        let (path, symbol) = binding_reference_parts(driver)?;
+        let base = implementation.path.parent()?;
+        let roles = structure_role_paths(implementation, "machine_driver");
+        if !roles.iter().any(|declared| declared == path)
+            || !get_string_array(host, &["symbols"])
+                .iter()
+                .any(|declared| declared == driver)
+            || !binding_symbol_reference_exists(base, implementation, driver)
+        {
+            return None;
+        }
+        let swift = fs::read_to_string(base.join(path)).ok()?;
+        let signature = swift_function_signature(&swift, symbol)?;
+        let state = get_str(host, &["types", "state"])?;
+        let input = get_str(host, &["types", "input"])?;
+        let record = get_str(host, &["types", "transition_record"])?;
+        (signature.parameter_types.first().map(String::as_str) == Some(state)
+            && signature.parameter_types.get(1).map(String::as_str) == Some(input)
+            && signature.return_type.as_deref() == Some(record))
+        .then_some(())
+    })();
+    if valid.is_none() {
+        diagnostics.push(error(
+            "structure.swift-host-driver-signature-mismatch",
+            &implementation.path,
+            "the Swift host driver must resolve in its declared role and accept the declared host state and input and return the declared host transition record",
+        ));
+    }
+}
+
+fn validate_swift_host_effects(implementation: &LoadedManifest, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(host) = get_path(&implementation.value, &["architecture", "swift_host"]) else {
+        return;
+    };
+    let Some(base) = implementation.path.parent() else {
+        return;
+    };
+    let symbols = get_string_array(host, &["symbols"]);
+    for protocol in existing_effect_protocols(implementation) {
+        let Some(executor) = protocol.executor_symbol.as_deref() else {
+            continue;
+        };
+        if !symbols.iter().any(|declared| declared == executor) {
+            continue;
+        }
+        let role = protocol
+            .executor_role
+            .as_deref()
+            .unwrap_or("effect_executor");
+        let valid = (|| {
+            let (file, symbol) = binding_reference_parts(executor)?;
+            if !structure_role_paths(implementation, role)
+                .iter()
+                .any(|path| path == file)
+                || !binding_symbol_reference_exists(base, implementation, executor)
+            {
+                return None;
+            }
+            let source = fs::read_to_string(base.join(file)).ok()?;
+            let signature = swift_function_signature(&source, symbol)?;
+            let effect = get_str(host, &["types", "effect"])?;
+            let result = get_str(host, &["types", "effect_result"])?;
+            (signature.parameter_types.first().map(String::as_str) == Some(effect)
+                && signature.return_type.as_deref() == Some(result))
+            .then_some(())
+        })();
+        if valid.is_none() {
+            diagnostics.push(error(
+                "structure.swift-host-executor-signature-mismatch",
+                &implementation.path,
+                format!(
+                    "Swift executor `{executor}` for effect `{}` must resolve in role `{role}` and use the declared host effect and result types",
+                    protocol.effect
+                ),
+            ));
+        }
+    }
+}
+
+fn validate_swift_host_bridge(implementation: &LoadedManifest, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(host) = get_path(&implementation.value, &["architecture", "swift_host"]) else {
+        return;
+    };
+    let valid = (|| {
+        let base = implementation.path.parent()?;
+        let driver = get_str(host, &["driver"])?;
+        let (driver_path, driver_symbol) = binding_reference_parts(driver)?;
+        let swift_edge = get_str(host, &["bridge", "swift"])?;
+        let (_, swift_symbol) = binding_reference_parts(swift_edge)?;
+        let rust_edge = get_str(host, &["bridge", "rust"])?;
+        let (rust_path, _) = binding_reference_parts(rust_edge)?;
+        if Path::new(rust_path)
+            .extension()
+            .and_then(|suffix| suffix.to_str())
+            != Some("rs")
+            || !get_string_array(host, &["symbols"])
+                .iter()
+                .any(|declared| declared == swift_edge)
+            || !binding_symbol_reference_exists(base, implementation, swift_edge)
+            || !binding_symbol_reference_exists(base, implementation, rust_edge)
+        {
+            return None;
+        }
+        let source = fs::read_to_string(base.join(driver_path)).ok()?;
+        let driver_body = effect_analysis::swift_exact_callable_source(&source, driver_symbol)?;
+        if !source_calls_symbol(driver_body, swift_symbol) {
+            return None;
+        }
+        let property_id = get_str(host, &["bridge", "property"])?;
+        let properties = property_targets_from_implementation(
+            implementation,
+            &["architecture", "reliability", "properties"],
+            "property",
+        );
+        let mut found = properties.iter().filter(|target| target.id == property_id);
+        let target = found.next()?;
+        (found.next().is_none()
+            && target.realizations.iter().any(|realization| {
+                realization_is_integration_test(realization)
+                    && binding_symbol_reference_exists(base, implementation, &realization.runner)
+                    && integration_test_execution(implementation, realization).is_ok()
+            }))
+        .then_some(())
+    })();
+    if valid.is_none() {
+        diagnostics.push(error(
+            "structure.swift-host-bridge-proof-missing",
+            &implementation.path,
+            "the Swift driver must call the exact declared Swift bridge, and the bridge must name an exact Rust callable and a native integration proof",
+        ));
+    }
+}
+
 fn validate_implementation(manifest: &LoadedManifest, diagnostics: &mut Vec<Diagnostic>) {
+    validate_swift_host_driver(manifest, diagnostics);
+    validate_swift_host_effects(manifest, diagnostics);
+    validate_swift_host_bridge(manifest, diagnostics);
     if get_path(
         &manifest.value,
         &["architecture", "machine", "execution_binding"],
@@ -28446,6 +28624,17 @@ fn build_effect_analysis_with_contract_sync(
         append_nested_owning_crate_aliases(manifest, &mut sources);
         append_pinned_rust_external_api(manifest, &mut sources);
     }
+    let swift_host = get_string_array(&manifest.value, &["architecture", "swift_host", "symbols"]);
+    let mixed_swift_host = binding == "rust" && !swift_host.is_empty();
+    if mixed_swift_host {
+        for symbol in swift_host {
+            if let Some((path, symbol)) = binding_reference_parts(&symbol) {
+                if binding_symbol_reference_parts_exist(base, manifest, path, symbol) {
+                    sources.insert(path.to_string(), fs::read_to_string(base.join(path))?);
+                }
+            }
+        }
+    }
     let digest_input = sources
         .iter()
         .flat_map(|(path, source)| [path.as_bytes(), b"\0", source.as_bytes(), b"\0"])
@@ -28481,7 +28670,11 @@ fn build_effect_analysis_with_contract_sync(
     .collect();
     let trusted_external_calls = trusted_pure_dependency_calls(manifest);
     Ok(effect_analysis::analyze(effect_analysis::AnalysisInput {
-        binding,
+        binding: if mixed_swift_host {
+            "rust-with-swift-host".into()
+        } else {
+            binding
+        },
         source_digest: format!("sha256:{}", sha256_bytes(&digest_input)),
         tool_digest: format!(
             "sha256:{}",
@@ -35514,6 +35707,19 @@ fn validate_rust_semantic_function_symbols(
             continue;
         };
 
+        let swift_host = get_string_array(
+            &implementation.value,
+            &["architecture", "swift_host", "symbols"],
+        );
+        if swift_host.iter().any(|host_symbol| host_symbol == symbol) {
+            let base = implementation
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            if binding_symbol_reference_exists(base, implementation, symbol) {
+                continue;
+            }
+        }
         if !rust_symbol_exists(summary, symbol) {
             diagnostics.push(error(
                 "implementation.rust.semantic-functions.symbol",
@@ -36269,8 +36475,14 @@ fn validate_rust_machine_execution_path(
     ) else {
         return;
     };
+    let swift_host = get_path(&implementation.value, &["architecture", "swift_host"]);
+    let swift_driver = swift_host.is_some_and(|host| get_str(host, &["driver"]) == Some(driver));
+    if swift_driver {
+        validate_swift_host_driver(implementation, diagnostics);
+        validate_swift_host_bridge(implementation, diagnostics);
+    }
     let driver = semantic_symbol_name(driver);
-    if !summary.functions.contains(driver) {
+    if !swift_driver && !summary.functions.contains(driver) {
         diagnostics.push(error(
             "structure.machine-driver-symbol-missing",
             &implementation.path,
@@ -36278,11 +36490,13 @@ fn validate_rust_machine_execution_path(
         ));
         return;
     }
-    if !rust_symbol_belongs_to_role(
-        summary,
-        driver,
-        &structure_role_paths(implementation, "machine_driver"),
-    ) {
+    if !swift_driver
+        && !rust_symbol_belongs_to_role(
+            summary,
+            driver,
+            &structure_role_paths(implementation, "machine_driver"),
+        )
+    {
         diagnostics.push(error(
             "structure.machine-driver-role-mismatch",
             &implementation.path,
@@ -36312,13 +36526,33 @@ fn validate_rust_machine_execution_path(
             ),
         ));
     }
-    if !rust_function_reaches(summary, driver, transition_record_function, None) {
+    if !swift_driver && !rust_function_reaches(summary, driver, transition_record_function, None) {
         diagnostics.push(error(
             "structure.machine-driver-transition-record-missing",
             &implementation.path,
             format!(
                 "machine driver `{driver}` does not reach canonical transition-record function `{transition_record_function}`"
             ),
+        ));
+    }
+
+    if swift_driver
+        && !swift_host
+            .and_then(|host| get_str(host, &["bridge", "rust"]))
+            .is_some_and(|entry| {
+                semantic_symbol_name(entry) == transition_record_function
+                    || rust_function_reaches(
+                        summary,
+                        semantic_symbol_name(entry),
+                        transition_record_function,
+                        None,
+                    )
+            })
+    {
+        diagnostics.push(error(
+            "structure.machine-driver-transition-record-missing",
+            &implementation.path,
+            "the Rust endpoint of the Swift driver bridge must reach the canonical Rust transition-record function",
         ));
     }
 
@@ -36442,7 +36676,8 @@ fn validate_rust_machine_execution_path(
             ),
         ));
     }
-    if !persistent
+    if !swift_driver
+        && !persistent
         && summary
             .function_signatures
             .get(driver)
@@ -36464,7 +36699,8 @@ fn validate_rust_machine_execution_path(
             ),
         ));
     }
-    if !persistent
+    if !swift_driver
+        && !persistent
         && summary
             .function_signatures
             .get(driver)
@@ -36488,6 +36724,39 @@ fn validate_rust_machine_execution_path(
             continue;
         };
         let executor = semantic_symbol_name(executor_symbol);
+        let swift_executor = swift_driver
+            && swift_host.is_some_and(|host| {
+                get_string_array(host, &["symbols"])
+                    .iter()
+                    .any(|symbol| symbol == executor_symbol)
+            });
+        if swift_executor {
+            validate_swift_host_effects(implementation, diagnostics);
+            let base = implementation
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."));
+            let reaches_executor = swift_host
+                .and_then(|host| get_str(host, &["driver"]))
+                .and_then(binding_reference_parts)
+                .and_then(|(path, symbol)| {
+                    fs::read_to_string(base.join(path))
+                        .ok()
+                        .map(|source| (source, symbol))
+                })
+                .is_some_and(|(source, symbol)| {
+                    effect_analysis::swift_exact_callable_source(&source, symbol)
+                        .is_some_and(|body| source_calls_symbol(body, executor))
+                });
+            if !reaches_executor {
+                diagnostics.push(error(
+                    "structure.machine-driver-effect-executor-missing",
+                    &implementation.path,
+                    format!("Swift machine driver `{driver}` does not call executor `{executor}` for effect `{}`", protocol.effect),
+                ));
+            }
+            continue;
+        }
         if !summary.functions.contains(executor) {
             diagnostics.push(error(
                 "structure.effect-protocol-executor-symbol-missing",
@@ -80661,18 +80930,19 @@ fn load_historical_swift_binding(
     active: &LoadedManifest,
     baseline: &str,
 ) -> Result<LoadedManifest> {
-    let relative = active
-        .path
-        .strip_prefix(root)
+    let root = fs::canonicalize(root)?;
+    let active_path = fs::canonicalize(&active.path)?;
+    let relative = active_path
+        .strip_prefix(&root)
         .context("active implementation lies outside the repository")?;
     let reference = relative
         .to_str()
         .ok_or_else(|| anyhow!("invalid implementation path"))?;
-    let resolved = git_revision(root, baseline)
+    let resolved = git_revision(&root, baseline)
         .filter(|revision| revision == baseline)
         .ok_or_else(|| anyhow!("historical binding requires an exact Git commit"))?;
-    check_binding_replacement_baseline(root, &active.path, &resolved, false)?;
-    let value = git_yaml_at_revision(root, &resolved, reference)
+    check_binding_replacement_baseline(&root, &active_path, &resolved, false)?;
+    let value = git_yaml_at_revision(&root, &resolved, reference)
         .ok_or_else(|| anyhow!("historical Swift binding is missing from {resolved}"))?;
     if get_str(&value, &["binding"]) != Some("swift")
         || get_str(&active.value, &["binding"]) != Some("rust")
