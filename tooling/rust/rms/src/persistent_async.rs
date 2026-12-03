@@ -8,7 +8,10 @@ mod envelope_flow;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum ExecutionBinding {
-    CallerDriven {},
+    CallerDriven {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        imported: Option<crate::imported_caller::Import>,
+    },
     Synchronous {},
     SynchronousEnvelopes {
         executors: Vec<ExecutorBinding>,
@@ -64,8 +67,19 @@ impl ExecutionBinding {
         )
     }
 
+    pub(crate) fn imported_caller(&self) -> Option<&crate::imported_caller::Import> {
+        match self {
+            Self::CallerDriven { imported } => imported.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn projects_total_reply(&self) -> bool {
+        matches!(self, Self::CallerDriven { imported: Some(import) } if import.reply_projection.is_some())
+    }
+
     pub(crate) fn is_caller_driven(&self) -> bool {
-        matches!(self, Self::CallerDriven {})
+        matches!(self, Self::CallerDriven { .. })
     }
 }
 
