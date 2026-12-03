@@ -35,6 +35,7 @@ mod effect_analysis;
 mod effect_executor;
 mod hunt;
 mod imported_caller;
+mod imported_case_replay;
 mod invocation_trace;
 mod persistent_async;
 mod probe;
@@ -17028,7 +17029,8 @@ fn execute_trace_producers(
             trace_producer_calls_transition_record(root, &manifest, &producer.runner, symbol)
         });
         let serializes_transition_records =
-            trace_producer_serializes_transition_records(root, &manifest, &producer.runner);
+            trace_producer_serializes_transition_records(root, &manifest, &producer.runner)
+                || imported_case_replay::verifies_serialization(&manifest, producer);
         let emits_invocations = trace_command_uses_invocation_records(&manifest, &producer.command);
         let serializes_invocations =
             trace_producer_serializes_invocation_records(root, &manifest, &producer.runner);
@@ -17159,7 +17161,23 @@ fn execute_trace_producers(
             ));
             status = "fail".to_string();
         } else if process.status.success() {
-            match build_producer_trace_report(&output_path, &manifest, producer) {
+            let report =
+                build_producer_trace_report(&output_path, &manifest, producer).and_then(|report| {
+                    if imported_case_replay::configured(&manifest)
+                        && producer.profile == "smoke"
+                        && !trace_has_errors(&report)
+                    {
+                        imported_case_replay::verify(
+                            &manifest,
+                            producer,
+                            &output_path,
+                            &temp_root,
+                            timeout_seconds,
+                        )?;
+                    }
+                    Ok(report)
+                });
+            match report {
                 Ok(generated) if !trace_has_errors(&generated) => {
                     let committed_path = root.join(&producer.bundle);
                     if record {
@@ -20535,7 +20553,8 @@ fn validate_trace_producer_declarations(
             trace_producer_calls_transition_record(base, implementation, &producer.runner, symbol)
         });
         let serializes_transition_records =
-            trace_producer_serializes_transition_records(base, implementation, &producer.runner);
+            trace_producer_serializes_transition_records(base, implementation, &producer.runner)
+                || imported_case_replay::verifies_serialization(implementation, &producer);
         let emits_invocations =
             trace_command_uses_invocation_records(implementation, &producer.command);
         let serializes_invocations =
@@ -30718,7 +30737,8 @@ fn inspect_transition_case_source_conformance(
         .filter(|case| !case.trim().is_empty())
         .collect::<BTreeSet<_>>();
     for case in &declared_cases {
-        if !source_identifier_occurs(&source, case)
+        if !imported_case_replay::configured(manifest)
+            && !source_identifier_occurs(&source, case)
             && !source_constructs_transition_case(&source, case)
         {
             push_unique_warning(
@@ -52499,7 +52519,8 @@ fn append_executable_proof_audit_checks_with_cache_builder<F>(
                 .parent()
                 .unwrap_or_else(|| Path::new(".")),
         );
-        if !trace_bundles.is_empty()
+        if imported_case_replay::configured(implementation)
+            || !trace_bundles.is_empty()
             || !trace_producers_from_implementation(implementation).is_empty()
         {
             match execute_trace_producers(
@@ -55152,6 +55173,9 @@ fn append_transition_trace_source_conformance_check(
         return;
     }
     let base = manifest.path.parent().unwrap_or_else(|| Path::new("."));
+    if imported_case_replay::configured(manifest) {
+        return; // Strict audit still requires a successful fresh producer and probe replay.
+    }
     let represented = matched_transition_role
         .and_then(|role| fs::read_to_string(base.join(role)).ok())
         .is_some_and(|source| source_identifier_occurs(&source, case));
