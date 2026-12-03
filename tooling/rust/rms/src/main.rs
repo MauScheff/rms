@@ -34,6 +34,7 @@ mod composition_model;
 mod effect_analysis;
 mod effect_executor;
 mod hunt;
+mod imported_caller;
 mod invocation_trace;
 mod persistent_async;
 mod probe;
@@ -1510,6 +1511,16 @@ enum BindingCommands {
         /// New Cargo package identity for this existing binding.
         #[arg(long)]
         package: String,
+        #[arg(long = "route-receipt")]
+        route_receipt: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Declare an existing repository-local Cargo path dependency.
+    AddPathDependency {
+        implementation: PathBuf,
+        #[arg(long = "crate")]
+        crate_name: String,
         #[arg(long = "route-receipt")]
         route_receipt: PathBuf,
         #[arg(long)]
@@ -10944,6 +10955,32 @@ fn run_main() -> Result<()> {
                 println!("route receipt: {}", receipt.receipt_id);
                 Ok(())
             }
+            BindingCommands::AddPathDependency {
+                implementation,
+                crate_name,
+                route_receipt,
+                dry_run,
+            } => {
+                let implementation = fs::canonicalize(implementation)?;
+                let root = repository_root_for_target(&implementation)?;
+                let task = format!("Declare Rust Cargo path dependency {crate_name}");
+                let receipt = require_route_receipt(
+                    &root,
+                    &route_receipt,
+                    "binding-path-dependency-add",
+                    &implementation,
+                    None,
+                );
+                if receipt.payload.task_sha256 != sha256_bytes(task.as_bytes()) {
+                    bail!("route receipt does not authorize the exact Cargo dependency");
+                }
+                run_add_rust_path_dependency(
+                    &implementation,
+                    &crate_name,
+                    &receipt.receipt_id,
+                    dry_run,
+                )
+            }
             BindingCommands::AddExternalCrate {
                 implementation,
                 crate_name,
@@ -18904,6 +18941,9 @@ fn property_artifact_exists(base: &Path, implementation: &LoadedManifest, refere
             return shell_function_exists(&base.join(path), symbol);
         }
     }
+    if imported_caller::is_caller_runner(implementation, reference) {
+        return true;
+    }
     binding_symbol_reference_exists(base, implementation, reference)
 }
 
@@ -20967,6 +21007,11 @@ fn validate_property_target_report(
             // Static analyzers inspect source rather than execute the operation.
             // Keep runner, oracle, command, and evidence validation for this lane.
             if realization.strategy != "static-analyzer"
+                && !imported_caller::caller_runner_calls_boundary(
+                    implementation,
+                    &target.id,
+                    realization,
+                )
                 && !property_runner_calls_operation_with_swift_index(
                     &realization_base,
                     implementation,
@@ -21782,6 +21827,9 @@ fn proof_source_binding<'a>(
     reference: &str,
 ) -> Option<&'a str> {
     let binding = get_str(&implementation.value, &["binding"]);
+    if binding == Some("rust") && imported_caller::is_caller_runner(implementation, reference) {
+        return Some("swift");
+    }
     if binding == Some("rust")
         && binding_reference_parts(reference).is_some_and(|(path, _)| {
             Path::new(path)
@@ -30294,7 +30342,10 @@ fn validate_canonical_machine_model(
         ("transition", types.transition.as_deref()),
         ("transition_record", types.transition_record.as_deref()),
     ] {
-        if value.is_none_or(str::is_empty) {
+        if value.is_none_or(str::is_empty)
+            && !(matches!(field, "reply" | "rejection")
+                && imported_caller::has_reply_projection(manifest))
+        {
             push_unique_warning(
                 diagnostics,
                 "structure.machine-type-missing",
@@ -32568,6 +32619,19 @@ fn validate_caller_driven_binding(manifest: &LoadedManifest, diagnostics: &mut V
     {
         reject("caller-driven providers cannot declare local drivers, executor/support roles, or runnable surfaces");
     }
+    if let Some(import) = get_path(
+        &manifest.value,
+        &["architecture", "machine", "execution_binding", "imported"],
+    ) {
+        let proof = serde_yaml::from_value::<imported_caller::Import>(import.clone())
+            .map_err(anyhow::Error::from)
+            .and_then(|import| imported_caller::verify_provider(manifest, &import));
+        if let Err(problem) = proof {
+            reject(&format!(
+                "invalid imported caller-driven provider: {problem}"
+            ));
+        }
+    }
     let functions = semantic_function_items(manifest);
     if functions.is_none_or(|functions| {
         functions.iter().any(|function| {
@@ -34047,6 +34111,7 @@ fn validate_rust_implementation(manifest: &LoadedManifest, diagnostics: &mut Vec
     validate_declared_rust_package(manifest, diagnostics, &cargo);
     validate_rust_dependency_allowlist(manifest, diagnostics, &cargo);
     validate_rust_external_crate_policies(manifest, diagnostics, &cargo);
+    validate_rust_path_dependency_policies(manifest, diagnostics);
     validate_rust_public_modules(manifest, diagnostics, &public_entrypoint);
     validate_rust_source_boundaries(manifest, diagnostics, &source_root, &cargo);
     validate_rust_typing(manifest, diagnostics, base, &source_root);
@@ -35377,6 +35442,7 @@ fn validate_rust_typing(
         inspect_rust_typing_file(implementation, diagnostics, &path, &parsed, &mut summary);
     }
 
+    imported_caller::extend_native_types(implementation, &mut summary);
     validate_rust_constructor_evidence(implementation, diagnostics, &summary);
     validate_rust_stateful_representation(implementation, diagnostics, &summary);
     validate_rust_declared_architecture_symbols(implementation, diagnostics, &summary);
@@ -35834,7 +35900,19 @@ fn validate_rust_declared_architecture_symbols(
     diagnostics: &mut Vec<Diagnostic>,
     summary: &RustTypingSummary,
 ) {
+    let caller_owns_envelopes = imported_caller::owns_envelope_at_caller(implementation);
     for declared in declared_architecture_symbols(&implementation.value) {
+        if caller_owns_envelopes
+            && matches!(
+                declared.role,
+                "machine.types.command_envelope"
+                    | "machine.types.event_envelope"
+                    | "machine.types.effect_envelope"
+                    | "machine.types.effect_result_envelope"
+            )
+        {
+            continue;
+        }
         let found = match declared.kind {
             DeclaredSymbolKind::Type => rust_type_exists(summary, &declared.symbol),
             DeclaredSymbolKind::Function => rust_symbol_exists(summary, &declared.symbol),
@@ -44371,6 +44449,12 @@ fn build_next_report_with_optional_program(
             "task changes only the native Rust package identity of an existing binding".to_string(),
         ];
     }
+    if rust_path_dependency_task(task).is_some() {
+        classification.lane = TaskLane::ImplementationCandidate;
+        classification.confidence = "deterministic".into();
+        classification.reasons =
+            vec!["the named Cargo dependency resolves to one package within the repository".into()];
+    }
     if external_rust_crate_declaration {
         classification.lane = TaskLane::ImplementationCandidate;
         classification.confidence = "deterministic".to_string();
@@ -44523,7 +44607,28 @@ fn build_next_report_with_optional_program(
     let bounded_existing_implementation = classification.lane == TaskLane::ImplementationCandidate
         && task_requests_declared_role_implementation_completion(task)
         && owner.status() == OwnerStatus::Selected;
-    let bounded_binding_metadata = (rust_package_identity_change
+    let path_dependency_change = rust_path_dependency_task(task).is_some_and(|name| {
+        owner.selected_module().is_some_and(|selection| {
+            load_manifest(&Path::new(&selection.path).with_file_name("implementation.yaml"))
+                .and_then(|implementation| resolve_rust_path_dependency(&implementation, name))
+                .is_ok()
+        })
+    });
+    let imported_caller_change = task == imported_caller::REPAIR_TASK
+        && explicit_module.is_some()
+        && owner.selected_module().is_some_and(|selected| {
+            load_manifest(&Path::new(&selected.path).with_file_name("implementation.yaml"))
+                .and_then(|implementation| imported_caller::repair_baseline(&implementation))
+                .is_ok()
+        });
+    if imported_caller_change {
+        classification.lane = TaskLane::ImplementationCandidate;
+        classification.confidence = "deterministic".into();
+        classification.reasons =
+            vec!["the selected caller-driven owner has a pinned local Cargo dependency".into()];
+    }
+    let bounded_binding_metadata = (path_dependency_change
+        || rust_package_identity_change
         || rust_public_reexports_change
         || integration_package_rebind)
         && owner.status() == OwnerStatus::Selected;
@@ -44635,6 +44740,10 @@ fn build_next_report_with_optional_program(
                         diagnostic.check.starts_with("intent.")
                     } else if matches!(owner.status(), OwnerStatus::Ambiguous | OwnerStatus::None) {
                         unresolved_owner_route_hard_blocker(&root, diagnostic)
+                    } else if imported_caller_change
+                        && imported_caller::realization_diagnostic(diagnostic, &owner)
+                    {
+                        false
                     } else if bounded_binding_metadata {
                         bounded_binding_metadata_route_hard_blocker(&root, diagnostic, &owner)
                     } else if authority_alignment_repair.is_some() {
@@ -44814,6 +44923,10 @@ fn build_next_report_with_optional_program(
         allowed_actions.extend(["machine-apply", "binding-migrate"]);
     } else if result == NextResult::Ready && authority_alignment_repair.is_some() {
         allowed_actions.push("authority-alignment");
+    } else if result == NextResult::Ready && imported_caller_change {
+        allowed_actions.push("imported-caller-apply");
+    } else if result == NextResult::Ready && path_dependency_change {
+        allowed_actions.push("binding-path-dependency-add");
     } else if result == NextResult::Ready {
         match classification.lane {
             TaskLane::Semantic => {
@@ -48202,6 +48315,10 @@ fn build_next_steps(
                     "Use `rms spec apply <implementation.yaml> --change-file <change.yaml> --route-receipt <RUN_ID> --dry-run`, then apply. Supply complete existing semantic_functions.set items; change only authorities to their exact sorted inferred rows. Preserve purity, symbols, kind, assumptions, discharges, and function evidence. Add only observed raw authorities and exact existing effectful facade bindings with containment evidence. Do not set or remove authorities/bindings, add named facades, change source, or waive unknown calls. This receipt fingerprints the current source and canonical declarations. All ordinary candidate and release checks remain required."
                 } else if task_requests_integration_package_rebind(task) {
                     "Use receipt-gated `rms spec apply <module.yaml> --change-file <change.yaml> --route-receipt <RUN_ID> --dry-run`, then apply. Supply only complete existing properties.set items. Change only owner-local integration-test realization package fields to the current toolchain.package. The guarded receipt rejects every other property, runner, command, owner, working-directory, or semantic change. Preserve all unrelated fields."
+                } else if task == imported_caller::REPAIR_TASK {
+                    "Use `rms spec apply <implementation.yaml> --change-file <proposal.yaml> --route-receipt <RUN_ID> --dry-run`, then apply. Supply only the imported execution binding and its single caller property and proof command."
+                } else if rust_path_dependency_task(task).is_some() {
+                    "Use `rms binding add-path-dependency <implementation.yaml> --crate <CARGO_KEY> --route-receipt <RUN_ID> --dry-run`, then apply. This records only the existing repository-local Cargo dependency."
                 } else if task_requests_rust_public_reexports_change(task) {
                     "Use `rms binding set-public-reexports <implementation.yaml> --from '<CURRENT_JSON_ARRAY>' --set '<NEW_JSON_ARRAY>' --route-receipt <RUN_ID>`, with --dry-run first. Absent current permissions mean []. The command requires an intact prior seal and permits only already-declared Rust dependency roots. It changes only public reexport permissions and provenance, not dependencies, source, contracts, or topology. If public contract meaning changes, route that semantic change separately."
                 } else if task_requests_rust_package_identity_change(task) {
@@ -56769,6 +56886,21 @@ fn parse_machine_change(
 
 fn validate_machine_change(manifest: &LoadedManifest, change: &MachineChange) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    if final_imported_reply_projection(manifest, change)
+        && (!final_machine_variants(manifest, "rejections", &change.machine.rejections, false)
+            .is_empty()
+            || change
+                .machine
+                .types
+                .as_ref()
+                .is_some_and(|types| types.rejection.is_some()))
+    {
+        diagnostics.push(error(
+            "machine-change.imported-rejection",
+            &manifest.path,
+            "a total imported transition cannot declare a rejection type or variant",
+        ));
+    }
     if change.machine.execution_binding.is_some()
         && (get_str(&manifest.value, &["spec"]) != Some(IMPLEMENTATION_V2_SPEC)
             || get_str(&manifest.value, &["binding"]) != Some("rust"))
@@ -57609,6 +57741,13 @@ fn final_transition_record_function<'a>(
         .unwrap_or_else(|| default_transition_record_function(manifest))
 }
 
+fn final_imported_reply_projection(manifest: &LoadedManifest, change: &MachineChange) -> bool {
+    change.machine.execution_binding.as_ref().map_or_else(
+        || imported_caller::has_reply_projection(manifest),
+        persistent_async::ExecutionBinding::projects_total_reply,
+    )
+}
+
 fn final_machine_types(manifest: &LoadedManifest, change: &MachineChange) -> MachineTypeNames {
     let mut types = machine_types_from_value(&manifest.value);
     if let Some(changed) = &change.machine.types {
@@ -57631,8 +57770,24 @@ fn final_machine_types(manifest: &LoadedManifest, change: &MachineChange) -> Mac
     types.command_envelope.get_or_insert(names.command_envelope);
     types.event.get_or_insert(names.event);
     types.event_envelope.get_or_insert(names.event_envelope);
-    types.reply.get_or_insert(names.reply);
-    types.rejection.get_or_insert(names.rejection);
+    if let Some(import) = change
+        .machine
+        .execution_binding
+        .as_ref()
+        .and_then(persistent_async::ExecutionBinding::imported_caller)
+    {
+        types.command = Some(import.types.event.clone());
+        types.event = Some(import.types.event.clone());
+        types.effect = Some(import.types.effect.clone());
+        types.effect_result = Some(import.types.event.clone());
+    }
+    if final_imported_reply_projection(manifest, change) {
+        types.reply = None;
+        types.rejection = None;
+    } else {
+        types.reply.get_or_insert(names.reply);
+        types.rejection.get_or_insert(names.rejection);
+    }
     types.transition.get_or_insert(names.transition);
     types
         .transition_record
@@ -57819,7 +57974,10 @@ fn validate_machine_signature_and_types(
         ("transition", types.transition.as_deref()),
         ("transition_record", types.transition_record.as_deref()),
     ] {
-        if value.is_none_or(str::is_empty) {
+        if value.is_none_or(str::is_empty)
+            && !(matches!(field, "reply" | "rejection")
+                && final_imported_reply_projection(manifest, change))
+        {
             diagnostics.push(error(
                 "structure.machine-type-missing",
                 &manifest.path,
@@ -65922,7 +66080,23 @@ fn validate_semantic_change(
             .and_then(|machine| machine.execution_binding.as_ref())
             .is_some_and(persistent_async::ExecutionBinding::is_caller_driven);
     if touches_caller_driven {
-        if let Some(value) = final_implementation_value(context, change) {
+        let candidate_value = if change
+            .machine
+            .as_ref()
+            .and_then(|machine| machine.execution_binding.as_ref())
+            .and_then(persistent_async::ExecutionBinding::imported_caller)
+            .is_some()
+        {
+            let machine =
+                semantic_machine_change_to_machine_change(change, context.implementation.as_ref());
+            spec_apply_candidate_context(context, change, machine.as_ref())
+                .ok()
+                .and_then(|candidate| candidate.implementation)
+                .map(|implementation| implementation.value)
+        } else {
+            final_implementation_value(context, change)
+        };
+        if let Some(value) = candidate_value {
             let candidate = LoadedManifest {
                 path: context.implementation.as_ref().map_or_else(
                     || context.target.clone(),
@@ -72485,6 +72659,7 @@ enum SemanticRevisionAuthority {
     BindingPackageSet,
     BindingPublicReexportsSet,
     BindingExternalCrateAdd,
+    BindingPathDependencyAdd,
     RepositoryMaintainerSeal,
 }
 
@@ -72496,6 +72671,7 @@ impl SemanticRevisionAuthority {
             Self::SurfaceApply => "rms surface apply",
             Self::BindingPackageSet => "rms binding set-package",
             Self::BindingPublicReexportsSet => "rms binding set-public-reexports",
+            Self::BindingPathDependencyAdd => "rms binding add-path-dependency",
             Self::BindingExternalCrateAdd => "rms binding add-external-crate",
             Self::RepositoryMaintainerSeal => "repository maintainer seal",
         }
@@ -72508,6 +72684,7 @@ impl SemanticRevisionAuthority {
             "rms surface apply" => Some(Self::SurfaceApply),
             "rms binding set-package" => Some(Self::BindingPackageSet),
             "rms binding set-public-reexports" => Some(Self::BindingPublicReexportsSet),
+            "rms binding add-path-dependency" => Some(Self::BindingPathDependencyAdd),
             "rms binding add-external-crate" => Some(Self::BindingExternalCrateAdd),
             "repository maintainer seal" => Some(Self::RepositoryMaintainerSeal),
             _ => None,
@@ -80791,6 +80968,215 @@ fn run_set_rust_package(
         println!("declared Rust package `{package}` in {}; Cargo.toml and RMS module identity are unchanged", implementation.display());
     }
     Ok(())
+}
+
+fn rust_path_dependency_task(task: &str) -> Option<&str> {
+    task.strip_prefix("Declare Rust Cargo path dependency ")
+        .filter(|name| valid_cargo_package_identity(name))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct RustPathDependency {
+    #[serde(rename = "crate")]
+    name: String,
+    package: String,
+    cargo_manifest: PathBuf,
+}
+
+fn declared_rust_path_dependencies(manifest: &LoadedManifest) -> Result<Vec<RustPathDependency>> {
+    get_path(&manifest.value, &["dependencies", "path_dependencies"])
+        .map(|value| serde_yaml::from_value(value.clone()).map_err(Into::into))
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
+fn validate_rust_path_dependency_policies(
+    manifest: &LoadedManifest,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let check = || -> Result<()> {
+        let mut names = BTreeSet::new();
+        let allowlist = get_string_array(
+            &manifest.value,
+            &["dependencies", "allowed_external_crates"],
+        );
+        for declaration in declared_rust_path_dependencies(manifest)? {
+            let name = &declaration.name;
+            if !names.insert(canonical_rust_crate_name(name))
+                || !allowlist.iter().any(|entry| {
+                    canonical_rust_crate_name(entry) == canonical_rust_crate_name(name)
+                })
+                || resolve_rust_path_dependency(manifest, name)? != declaration
+            {
+                bail!("Cargo path dependency `{name}` does not match its unique canonical package and manifest");
+            }
+        }
+        Ok(())
+    };
+    if let Err(problem) = check() {
+        diagnostics.push(error(
+            "implementation.rust.dependencies.path",
+            &manifest.path,
+            problem.to_string(),
+        ));
+    }
+}
+
+fn resolve_rust_path_dependency(
+    manifest: &LoadedManifest,
+    name: &str,
+) -> Result<RustPathDependency> {
+    if !valid_cargo_package_identity(name)
+        || get_str(&manifest.value, &["binding"]) != Some("rust")
+        || get_str(&manifest.value, &["spec"]) != Some(IMPLEMENTATION_V2_SPEC)
+    {
+        bail!("an exact Cargo key and a Rust implementation v0.2 are required");
+    }
+    let repository = fs::canonicalize(repository_root_for_target(&manifest.path)?)?;
+    let base = manifest
+        .path
+        .parent()
+        .context("missing binding directory")?;
+    let cargo_path =
+        fs::canonicalize(base.join(
+            get_str(&manifest.value, &["toolchain", "cargo_manifest"]).unwrap_or("Cargo.toml"),
+        ))?;
+    if !cargo_path.starts_with(&repository) {
+        bail!("consumer Cargo.toml is outside the repository");
+    }
+    let cargo: TomlValue = toml::from_str(&fs::read_to_string(&cargo_path)?)?;
+    let mut entries = cargo_dependency_entries(&cargo)
+        .into_iter()
+        .filter(|(key, _)| canonical_rust_crate_name(key) == canonical_rust_crate_name(name));
+    let (key, entry) = entries.next().context("Cargo dependency is absent")?;
+    if key != name || entries.next().is_some() {
+        bail!("Cargo dependency must have one exact declaration");
+    }
+    let relative = entry
+        .get("path")
+        .and_then(TomlValue::as_str)
+        .filter(|path| !path.is_empty() && Path::new(path).is_relative())
+        .context("Cargo dependency must have a relative path")?;
+    if ["git", "registry", "registry-index", "workspace"]
+        .iter()
+        .any(|key| entry.get(key).is_some())
+    {
+        bail!("Cargo dependency has another source selector");
+    }
+    let package_path = fs::canonicalize(
+        cargo_path
+            .parent()
+            .context("missing Cargo directory")?
+            .join(relative)
+            .join("Cargo.toml"),
+    )?;
+    if !package_path.starts_with(&repository) || package_path == cargo_path {
+        bail!("Cargo dependency must resolve to another package inside the repository");
+    }
+    let provider: TomlValue = toml::from_str(&fs::read_to_string(&package_path)?)?;
+    let (expected, _) = cargo_dependency_package_and_version(name, entry);
+    if provider
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(TomlValue::as_str)
+        != Some(expected)
+    {
+        bail!("Cargo path package does not match declared identity `{expected}`");
+    }
+    Ok(RustPathDependency {
+        name: name.to_string(),
+        package: expected.to_string(),
+        cargo_manifest: package_path.strip_prefix(repository)?.to_path_buf(),
+    })
+}
+
+fn run_add_rust_path_dependency(
+    implementation: &Path,
+    name: &str,
+    receipt: &str,
+    dry_run: bool,
+) -> Result<()> {
+    let mut manifest = load_manifest(implementation)?;
+    let dependency = resolve_rust_path_dependency(&manifest, name)?;
+    let mut checks = Vec::new();
+    append_semantic_revision_audit_check(&manifest, true, &mut checks);
+    if let Some(check) = checks.iter().find(|check| check.result != "pass") {
+        bail!(
+            "path dependency declaration requires an intact prior revision: {}: {}",
+            check.id,
+            check.note
+        );
+    }
+    let mut dependencies = declared_rust_path_dependencies(&manifest)?;
+    if let Some(existing) = dependencies
+        .iter()
+        .find(|entry| canonical_rust_crate_name(&entry.name) == canonical_rust_crate_name(name))
+    {
+        if *existing == dependency {
+            return Ok(());
+        }
+        bail!("Cargo path dependency `{name}` already has a different canonical package or path");
+    }
+    if external_rust_crate_declarations(&manifest.value)?
+        .iter()
+        .any(|entry| {
+            canonical_rust_crate_name(&entry.crate_name) == canonical_rust_crate_name(name)
+        })
+    {
+        bail!("Cargo path dependency `{name}` already has a registry declaration");
+    }
+    dependencies.push(dependency.clone());
+    set_yaml_sequence_path(
+        &mut manifest.value,
+        &["dependencies", "path_dependencies"],
+        dependencies
+            .into_iter()
+            .map(serde_yaml::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+    );
+    let mut allowed = get_string_array(
+        &manifest.value,
+        &["dependencies", "allowed_external_crates"],
+    );
+    if !allowed
+        .iter()
+        .any(|item| canonical_rust_crate_name(item) == canonical_rust_crate_name(name))
+    {
+        allowed.push(name.to_string());
+        set_yaml_string_sequence_path(
+            &mut manifest.value,
+            &["dependencies", "allowed_external_crates"],
+            &allowed,
+        );
+    }
+    if dry_run {
+        print!("{}", serde_yaml::to_string(&manifest.value)?);
+        return Ok(());
+    }
+    let base = implementation
+        .parent()
+        .context("missing binding directory")?;
+    let directory = base.join("verification/binding-changes");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!(
+        "path-dependency-{}.yaml",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    let record = serde_yaml::to_string(&json!({
+        "spec": "rms/binding-path-dependency-change/v0.1",
+        "dependency": dependency,
+        "route_receipt": receipt,
+    }))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?
+        .write_all(record.as_bytes())?;
+    seal_implementation_semantics(
+        &mut manifest,
+        &path,
+        SemanticRevisionAuthority::BindingPathDependencyAdd,
+    )
 }
 
 fn run_add_external_rust_crate(
@@ -90853,6 +91239,17 @@ fn validate_spec_change_route_receipt(
         Err(error) => error,
     };
     if let Ok(receipt) =
+        validate_route_receipt(root, reference, "imported-caller-apply", target, None)
+    {
+        if receipt.payload.task_sha256 != sha256_bytes(imported_caller::REPAIR_TASK.as_bytes()) {
+            bail!("receipt does not authorize the exact imported caller repair");
+        }
+        let context = load_spec_target(target)?;
+        let change = parse_semantic_change(change_json, change_yaml, change_file)?;
+        imported_caller::validate_repair_change(&context, &change)?;
+        return Ok(receipt);
+    }
+    if let Ok(receipt) =
         validate_route_receipt(root, reference, "authority-alignment", target, None)
     {
         let context = load_spec_target(target)?;
@@ -94925,6 +95322,115 @@ libc = "0.2"
         assert!(dependencies.contains("serde"));
         assert!(dependencies.contains("proptest"));
         assert!(dependencies.contains("libc"));
+    }
+
+    #[test]
+    fn local_rust_path_dependency_requires_exact_contained_cargo_package() {
+        let root = unique_test_dir("local-cargo-path-dependency");
+        let owner = root.join("modules/consumer");
+        let provider = root.join("shared/provider");
+        fs::create_dir_all(&owner).unwrap();
+        fs::create_dir_all(&provider).unwrap();
+        fs::write(root.join("README.md"), "fixture").unwrap();
+        initialize_test_git_repository(&root);
+        let implementation = owner.join("implementation.yaml");
+        let cargo = owner.join("Cargo.toml");
+        let provider_cargo = provider.join("Cargo.toml");
+        let before_cargo = r#"
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[dependencies]
+endpoint-engine = { package = "provider", path = "../../shared/provider" }
+"#;
+        fs::write(&cargo, before_cargo).unwrap();
+        fs::write(
+            &provider_cargo,
+            "[package]\nname = 'provider'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        fs::write(&implementation, "spec: rms/implementation/v0.2\nmodule: consumer\nbinding: rust\ndependencies: {allowed_external_crates: [serde_json]}\n").unwrap();
+        fs::write(
+            owner.join("module.yaml"),
+            "spec: rms/module/v0.1\nmodule: {name: consumer}\n",
+        )
+        .unwrap();
+        let record = owner.join("prior.yaml");
+        fs::write(&record, "prior: immutable\n").unwrap();
+        seal_implementation_semantics(
+            &mut load_manifest(&implementation).unwrap(),
+            &record,
+            SemanticRevisionAuthority::SpecApply,
+        )
+        .unwrap();
+
+        let binding = load_manifest(&implementation).unwrap();
+        assert_eq!(
+            resolve_rust_path_dependency(&binding, "endpoint-engine")
+                .unwrap()
+                .cargo_manifest,
+            Path::new("shared/provider/Cargo.toml")
+        );
+        for invalid in ["missing", "endpoint_engine"] {
+            assert!(resolve_rust_path_dependency(&binding, invalid).is_err());
+        }
+        fs::write(&provider_cargo, "[package]\nname = 'wrong'\n").unwrap();
+        assert!(resolve_rust_path_dependency(&binding, "endpoint-engine").is_err());
+        fs::write(&provider_cargo, "[package]\nname = 'provider'\n").unwrap();
+        let outside = unique_test_dir("outside-cargo-path-dependency");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Cargo.toml"), "[package]\nname = 'provider'\n").unwrap();
+        let outside_path = format!(
+            "../../../{}",
+            outside.file_name().unwrap().to_str().unwrap()
+        );
+        fs::write(
+            &cargo,
+            before_cargo.replace("../../shared/provider", &outside_path),
+        )
+        .unwrap();
+        assert!(resolve_rust_path_dependency(&binding, "endpoint-engine")
+            .unwrap_err()
+            .to_string()
+            .contains("inside the repository"));
+        fs::write(&cargo, before_cargo).unwrap();
+
+        let before_implementation = fs::read(&implementation).unwrap();
+        run_add_rust_path_dependency(&implementation, "endpoint-engine", "receipt", true).unwrap();
+        assert_eq!(fs::read(&implementation).unwrap(), before_implementation);
+        run_add_rust_path_dependency(&implementation, "endpoint-engine", "receipt", false).unwrap();
+        assert_eq!(fs::read_to_string(&cargo).unwrap(), before_cargo);
+        let binding = load_manifest(&implementation).unwrap();
+        let mut diagnostics = Vec::new();
+        validate_rust_dependency_allowlist(
+            &binding,
+            &mut diagnostics,
+            &toml::from_str(before_cargo).unwrap(),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(external_rust_crate_declarations(&binding.value)
+            .unwrap()
+            .is_empty());
+        validate_rust_path_dependency_policies(&binding, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        fs::write(
+            &cargo,
+            before_cargo.replace("../../shared/provider", &outside_path),
+        )
+        .unwrap();
+        validate_rust_path_dependency_policies(&binding, &mut diagnostics);
+        assert_eq!(
+            diagnostics[0].check,
+            "implementation.rust.dependencies.path"
+        );
+        fs::write(&cargo, before_cargo).unwrap();
+        let mut checks = Vec::new();
+        append_semantic_revision_audit_check(&binding, true, &mut checks);
+        assert!(
+            checks.iter().all(|check| check.result == "pass"),
+            "{checks:?}"
+        );
     }
 
     #[test]

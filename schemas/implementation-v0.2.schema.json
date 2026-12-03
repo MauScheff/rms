@@ -71,6 +71,21 @@
     },
     "dependencies": {
       "type": "object",
+      "properties": {
+        "path_dependencies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["crate", "package", "cargo_manifest"],
+            "properties": {
+              "crate": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+              "package": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+              "cargo_manifest": {"type": "string", "minLength": 1}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
       "additionalProperties": true
     },
     "distribution": {
@@ -328,7 +343,53 @@
             {
               "type": "object",
               "required": ["kind"],
-              "properties": {"kind": {"const": "caller-driven"}},
+              "properties": {
+                "kind": {"const": "caller-driven"},
+                "imported": {
+                  "type": "object",
+                  "required": ["dependency", "record_function", "facade_crate_alias", "types", "caller"],
+                  "properties": {
+                    "dependency": {"type": "string", "minLength": 1},
+                    "record_function": {"type": "string", "minLength": 1},
+                    "facade_crate_alias": {"type": "string", "minLength": 1},
+                    "reply_projection": {
+                      "type": "object",
+                      "required": ["predicate", "serializer"],
+                      "properties": {
+                        "predicate": {"type": "string", "pattern": "^[^#]+#[^#]+$"},
+                        "serializer": {"type": "string", "pattern": "^[^#]+#[^#]+$"}
+                      },
+                      "additionalProperties": false
+                    },
+                    "caller": {
+                      "type": "object",
+                      "required": ["command", "observed_event", "effect", "effect_result", "property"],
+                      "properties": {
+                        "command": {"type": "string", "pattern": "^[^#]+#[^#]+$"},
+                        "observed_event": {"type": "string", "pattern": "^[^#]+#[^#]+$"},
+                        "effect": {"type": "string", "pattern": "^[^#]+#[^#]+$"},
+                        "effect_result": {"type": "string", "pattern": "^[^#]+#[^#]+$"},
+                        "property": {"type": "string", "minLength": 1}
+                      },
+                      "additionalProperties": false
+                    },
+                    "types": {
+                      "type": "object",
+                      "required": ["state", "input", "event", "effect", "transition", "transition_record"],
+                      "properties": {
+                        "state": {"type": "string", "minLength": 1},
+                        "input": {"type": "string", "minLength": 1},
+                        "event": {"type": "string", "minLength": 1},
+                        "effect": {"type": "string", "minLength": 1},
+                        "transition": {"type": "string", "minLength": 1},
+                        "transition_record": {"type": "string", "minLength": 1}
+                      },
+                      "additionalProperties": false
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
               "additionalProperties": false
             },
             {
@@ -511,6 +572,21 @@
           "uniqueItems": true
         }
       },
+      "if": {
+        "required": ["execution_binding"],
+        "properties": {"execution_binding": {
+          "required": ["imported"],
+          "properties": {"imported": {"required": ["reply_projection"]}}
+        }}
+      },
+      "then": {
+        "properties": {"types": {"not": {"anyOf": [
+          {"required": ["reply"]}, {"required": ["rejection"]}
+        ]}}}
+      },
+      "else": {
+        "properties": {"types": {"required": ["reply", "rejection"]}}
+      },
       "additionalProperties": false
     },
     "machineTypes": {
@@ -519,8 +595,6 @@
         "state",
         "command",
         "event",
-        "reply",
-        "rejection",
         "transition",
         "transition_record"
       ],
